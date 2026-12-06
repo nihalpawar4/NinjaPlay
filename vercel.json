@@ -17,11 +17,18 @@
         { "key": "Cache-Control", "value": "public, max-age=0, must-revalidate" },
         { "key": "Content-Type", "value": "application/manifest+json" }
       ]
+    },
+    {
+      "source": "/.well-known/assetlinks.json",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=300" },
+        { "key": "Content-Type", "value": "application/json" }
+      ]
     }
   ],
   "rewrites": [
     {
-      "source": "/((?!assets/|art/|icons/|downloads/|sw\\.js|manifest\\.webmanifest|manifest\\.json|icon\\.svg).*)",
+      "source": "/((?!\\.well-known/|assets/|art/|icons/|downloads/|sw\\.js|manifest\\.webmanifest|manifest\\.json|icon\\.svg).*)",
       "destination": "/index.html"
     }
   ]

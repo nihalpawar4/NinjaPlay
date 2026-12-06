@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.ninjaplay.arcade",
+      "sha256_cert_fingerprints": [
+        "24:A0:A7:6B:55:A5:14:BB:E6:7B:F1:11:5B:B9:BA:43:58:36:86:30:75:E0:9D:DA:09:E5:04:29:F7:B2:93:16"
+      ]
+    }
+  }
+]
