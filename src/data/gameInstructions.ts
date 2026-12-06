@@ -99,7 +99,7 @@ export const GAME_INSTRUCTIONS: Record<GameId, GameInstructionGuide> = {
         num: '01',
         title: 'AIM, TILT & DROP',
         description:
-          'Drag across the sky to position the piece, tap Rotate if needed, then press DROP PIECE.',
+          'Drag across the sky to align the piece, tap Rotate if needed, and release or tap to drop.',
         diagram: 'stack_drop',
       },
       {

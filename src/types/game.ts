@@ -235,13 +235,19 @@ export interface StackStormMatchState {
   mode: StackStormMode;
   level: number;
   seed: number;
+  startedAt?: number;
   targetHeightM: number;
   twist: StackStormTwist;
   currentPieceIndex: number;
   turnIndex: number;
+  currentTurnIndex?: number;
+  currentTurnUid?: string;
+  turnOrder?: string[];
   turnStartedAt: number;
+  turnDeadline?: number;
   drops: StackStormDropRecord[];
   participants: StackStormParticipantState[];
+  scores?: Record<string, number>;
   status: 'active' | 'stabilizing' | 'won' | 'collapsed';
   winnerId: string | null;
   bestHeightM: number;
@@ -367,6 +373,8 @@ export interface MarbleRushMatchState {
     isBot: boolean;
     colorIdx: number;
   }>;
+  scores?: Record<string, number>;
+  finishOrder?: string[];
   winnerId: string | null;
   status: 'active' | 'finished';
 }
@@ -474,6 +482,8 @@ export interface MonsoonLaneMatchState {
   timeLimitSec: number;
   startedAt: number;
   packets: Record<string, MonsoonPlayerPacket>;
+  scores?: Record<string, number>;
+  finishOrder?: string[];
   winnerId: string | null;
   status: 'active' | 'finished';
 }
@@ -543,6 +553,7 @@ export interface GlowTrailsMatchState {
     isBot: boolean;
     colorIdx: number;
   }>;
+  scores?: Record<string, number>;
   winnerId: string | null;
   status: 'active' | 'finished';
 }
@@ -705,17 +716,25 @@ export interface BingoParticipantState {
 export interface BingoMatchState {
   matchId: string;
   level: number;
+  seed?: number;
+  startedAt?: number;
   twist: BingoTwist;
   turnSeconds: number;
   targetLinesNeeded?: number;
   frozenUnlocked?: boolean;
   calledNumbers: number[];
   turnIndex: number;
+  currentTurnIndex?: number;
+  currentTurnUid?: string;
+  turnOrder?: string[];
   turnStartedAt: number;
+  turnDeadline?: number;
   doubleCallRemaining: number;
   bonusGemNumbers: number[];
   lockedCenterNumber: number | null;
   participants: BingoParticipantState[];
+  players?: Record<string, { score?: number; linesCount?: number; ready?: boolean }>;
+  winners?: string[];
   winnerId: string | null;
   lastCalledBy?: string;
   lastCalledNumber?: number;

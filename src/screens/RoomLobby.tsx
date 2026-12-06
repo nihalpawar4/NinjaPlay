@@ -15,6 +15,7 @@ import { HelpGuideButton, HowToPlayModal } from '../components/HowToPlayModal';
 import { GAMES_CATALOG } from '../games/registry';
 import { backend } from '../services/backend';
 import { isPlayerLiveOnline } from '../services/presenceService';
+import { asArray } from '../utils/rtdbSafe';
 import { sfx } from '../utils/sfx';
 
 export const RoomLobby: React.FC<{
@@ -40,7 +41,7 @@ export const RoomLobby: React.FC<{
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [inviteStatus, setInviteStatus] = useState<Record<string, 'sending' | 'invited'>>({});
-  const [roomBusy, setRoomBusy] = useState<'create' | 'join' | null>(null);
+  const [roomBusy, setRoomBusy] = useState<'create' | 'join' | 'start' | null>(null);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const inviteTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const onLaunchRef = useRef(onLaunchMatch);
@@ -228,18 +229,36 @@ export const RoomLobby: React.FC<{
   };
 
   const handleStart = async () => {
-    if (!room) return;
-    if (room.players.length < 2) {
+    if (!room || roomBusy === 'start') return;
+    const roomPlayers = asArray(room.players);
+    if (roomPlayers.length < 2) {
       onNotify(`Share code ${room.code} so at least 2 players are in the lobby!`);
       return;
     }
-    sfx.win();
-    const started = await backend.startRoomMatch(room.code);
-    if (started) onLaunchMatch(started);
+    setRoomBusy('start');
+    try {
+      const started = await backend.startRoomMatch(room.code);
+      if (!started) {
+        sfx.error();
+        onNotify('Could not start match right now. Please try again.');
+        return;
+      }
+      sfx.win();
+      onLaunchMatch(started);
+    } catch (err) {
+      sfx.error();
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not start match right now. Please try again.'
+      );
+    } finally {
+      setRoomBusy(null);
+    }
   };
 
   const isHost = room?.hostId === progress.playerId;
-  const readyCount = room?.players.filter((p) => p.ready).length ?? 0;
+  const readyCount = asArray(room?.players).filter((p) => p.ready).length;
 
   return (
     <div className="relative flex flex-col justify-between h-full w-full px-3 pt-2.5 pb-3 overflow-hidden">
@@ -558,11 +577,11 @@ export const RoomLobby: React.FC<{
           </button>
           <button
             type="button"
-            disabled={!isHost}
+            disabled={!isHost || roomBusy === 'start'}
             onClick={handleStart}
-            className="btn-gold-glow py-3 rounded-2xl text-lg"
+            className="btn-gold-glow py-3 rounded-2xl text-lg disabled:opacity-65"
           >
-            {isHost ? 'START MATCH' : 'HOST STARTING'}
+            {roomBusy === 'start' ? 'STARTING...' : isHost ? 'START MATCH' : 'HOST STARTING'}
           </button>
         </div>
       )}

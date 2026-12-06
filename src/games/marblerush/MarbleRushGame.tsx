@@ -8,14 +8,22 @@ import { MarbleRushRenderer } from './marbleRenderer';
 import { AvatarId, GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
+import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
-import { BackRoundButton } from '../../components/HudChrome';
+import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
 import { LevelTwistBanner } from '../../components/LevelTwistBanner';
 import { hasSeenTutorial } from '../../data/gameInstructions';
 import { NinjaPlayLogo } from '../../assets/svg/BrandAndIcons';
+import {
+  FloatingTouchRing,
+  TouchControlHint,
+  useAutoFadeControlHint,
+  useControlModePreference,
+  useGameTouchControls,
+} from '../../hooks/useGameTouchControls';
 
 interface HudSnapshot {
   rank: number;
@@ -93,9 +101,10 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
   onProgressTick,
   onSelectNextLevel,
 }) => {
-  const { progress: ctxProgress } = useGameContext();
+  const { progress: ctxProgress, updateProgress } = useGameContext();
   const activeProgress = ctxProgress ?? propProgress;
   const isRoomMatch = Boolean(initialRoom?.marbleRushMatch);
+  const [controlMode] = useControlModePreference();
 
   const levelCfg = useMemo(() => getMarbleRushLevel(level), [level]);
 
@@ -112,9 +121,10 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
   const liveRoomRef = useRef<GameRoom | null>(initialRoom ?? null);
   liveRoomRef.current = liveRoom;
 
-  const [showHowToPlay, setShowHowToPlay] = useState<boolean>(
-    () => !hasSeenTutorial('marblerush')
+  const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
+    hasSeenTutorial('marblerush') ? null : 'guide'
   );
+  const showHowToPlay = modalMode !== null;
   const pausedRef = useRef<boolean>(showHowToPlay);
   pausedRef.current = showHowToPlay;
 
@@ -135,16 +145,28 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     bonusGems: 0,
   });
 
-  // Steer & boost input state refs (multi-touch pad + canvas drag + desktop keys)
+  // Steer & boost input state refs (full-screen delta touch + classic pad + desktop keys)
   const pressedKeysRef = useRef<Set<string>>(new Set());
   const padSteerRef = useRef<number>(0);
-  const canvasSteerRef = useRef<number>(0);
   const padPointerIdRef = useRef<number | null>(null);
-  const canvasDragPointerIdRef = useRef<number | null>(null);
-  const canvasDragStartXRef = useRef<number>(0);
+  const swipeAnchorRef = useRef<{ x: number; y: number; fired: boolean }>({
+    x: 0,
+    y: 0,
+    fired: false,
+  });
   const steerPadContainerRef = useRef<HTMLDivElement | null>(null);
   const [activeSteerUI, setActiveSteerUI] = useState<-1 | 0 | 1>(0);
   const [boostPressedUI, setBoostPressedUI] = useState(false);
+
+  const { visible: hintVisible, dismissHint } = useAutoFadeControlHint(
+    `${levelCfg.level}_${runSeed}_${controlMode}`,
+    controlMode === 'touch'
+  );
+
+  const handleToggleSound = useCallback(() => {
+    const muted = sfx.toggleMute();
+    updateProgress?.((prev) => ({ ...prev, soundMuted: muted }));
+  }, [updateProgress]);
 
   const lastHudSyncRef = useRef(0);
   const lastRoomSyncRef = useRef(0);
@@ -162,8 +184,6 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     const combined =
       Math.abs(padSteerRef.current) > 0.05
         ? padSteerRef.current
-        : Math.abs(canvasSteerRef.current) > 0.05
-        ? canvasSteerRef.current
         : keySteer;
 
     const clamped = Math.max(-1, Math.min(1, combined));
@@ -192,7 +212,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       },
     ];
 
-    if (rivalMode && !initialRoom?.players) {
+    const initialRoomPlayers = asArray(initialRoom?.players);
+    if (rivalMode && initialRoomPlayers.length === 0) {
       const rivalMeta = getRivalMeta(rivalMode.rivalId);
       list.push({
         id: `rival_${rivalMode.rivalId}`,
@@ -206,8 +227,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       return list;
     }
 
-    if (initialRoom?.players) {
-      for (const rp of initialRoom.players) {
+    if (initialRoomPlayers.length > 0) {
+      for (const rp of initialRoomPlayers) {
         if (rp.id === activeProgress.playerId) continue;
         if (list.length >= 4) break;
         list.push({
@@ -249,11 +270,9 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     const unsub = backend.subscribeRoom(initialRoom.code, (updated) => {
       if (!updated) return;
       setLiveRoom(updated);
-      if (updated.marbleRushMatch?.packets) {
-        physicsRef.current?.applyRemotePackets(
-          updated.marbleRushMatch.packets,
-          activeProgress.playerId
-        );
+      const safePackets = asRecord(updated.marbleRushMatch?.packets);
+      if (Object.keys(safePackets).length > 0) {
+        physicsRef.current?.applyRemotePackets(safePackets, activeProgress.playerId);
       }
     });
     return unsub;
@@ -281,13 +300,14 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
       if (liveRoomRef.current?.roomFormat === 'team_2v2') {
         const sorted = physics.getSortedStandings();
+        const roomPlayers = asArray(liveRoomRef.current.players);
         const myTeam =
-          liveRoomRef.current.players.find((rp) => rp.id === activeProgress.playerId)?.team ?? 'gold';
+          roomPlayers.find((rp) => rp.id === activeProgress.playerId)?.team ?? 'gold';
         let goldPts = 0;
         let emeraldPts = 0;
         sorted.forEach((m, idx) => {
           const pts = Math.max(1, sorted.length - idx);
-          const team = liveRoomRef.current?.players.find((rp) => rp.id === m.id)?.team ?? 'gold';
+          const team = roomPlayers.find((rp) => rp.id === m.id)?.team ?? 'gold';
           if (team === 'gold') goldPts += pts;
           else emeraldPts += pts;
         });
@@ -404,7 +424,6 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     setCountdownText('3');
     setLapBannerText(null);
     padSteerRef.current = 0;
-    canvasSteerRef.current = 0;
     setActiveSteerUI(0);
     setBoostPressedUI(false);
 
@@ -575,7 +594,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     }
   }, []);
 
-  // Desktop keyboard support (ArrowLeft/ArrowRight, A/D + Space/Shift for Boost)
+  // Desktop keyboard support (ArrowLeft/ArrowRight, A/D + Space/ArrowUp/Shift for Boost)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (pausedRef.current || outcomeLockedRef.current) return;
@@ -585,10 +604,15 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
         e.code === 'ArrowRight' ||
         e.code === 'KeyD'
       ) {
+        dismissHint();
         pressedKeysRef.current.add(e.code);
         applyCombinedSteer();
-      } else if ((e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') && !e.repeat) {
+      } else if (
+        (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') &&
+        !e.repeat
+      ) {
         e.preventDefault();
+        dismissHint();
         handleTriggerBoost();
       }
     };
@@ -611,7 +635,38 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [applyCombinedSteer, handleTriggerBoost]);
+  }, [applyCombinedSteer, dismissHint, handleTriggerBoost]);
+
+  const { ring, handlers: touchHandlers } = useGameTouchControls<HTMLDivElement>({
+    disabled: controlMode !== 'touch' || showHowToPlay || Boolean(outcome),
+    maxRadius: 16,
+    recenterDistance: 28,
+    onAnyInput: dismissHint,
+    onPrimaryStart: ({ clientX, clientY }) => {
+      swipeAnchorRef.current = { x: clientX, y: clientY, fired: false };
+    },
+    onPrimaryMove: ({ clientX, clientY, stepDx, rect }) => {
+      const deltaNormD = (stepDx / Math.max(220, rect.width * 0.62)) * 2.0;
+      physicsRef.current?.applyTouchSteerDelta(deltaNormD, stepDx);
+
+      const anchor = swipeAnchorRef.current;
+      const upDy = anchor.y - clientY;
+      const absDx = Math.abs(clientX - anchor.x);
+      if (!anchor.fired && upDy >= 40 && upDy > absDx * 0.85) {
+        anchor.fired = true;
+        handleTriggerBoost();
+      }
+      if (clientY > anchor.y + 12) {
+        swipeAnchorRef.current = { x: clientX, y: clientY, fired: false };
+      }
+    },
+    onSecondaryDown: () => {
+      handleTriggerBoost();
+    },
+    onDoubleTap: () => {
+      handleTriggerBoost();
+    },
+  });
 
   // Continuous multi-touch steer pad (< | >)
   const updateSteerFromPadClientX = (clientX: number) => {
@@ -652,28 +707,6 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     }
   };
 
-  // Optional direct track horizontal swipe/drag steering on canvas
-  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (pausedRef.current || outcomeLockedRef.current) return;
-    canvasDragPointerIdRef.current = e.pointerId;
-    canvasDragStartXRef.current = e.clientX;
-    canvasSteerRef.current = 0;
-  };
-
-  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (canvasDragPointerIdRef.current !== e.pointerId) return;
-    const dx = e.clientX - canvasDragStartXRef.current;
-    canvasSteerRef.current = Math.max(-1, Math.min(1, dx / 54));
-    applyCombinedSteer();
-  };
-
-  const handleCanvasPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (canvasDragPointerIdRef.current !== e.pointerId) return;
-    canvasDragPointerIdRef.current = null;
-    canvasSteerRef.current = 0;
-    applyCombinedSteer();
-  };
-
   const handleRetry = () => {
     sfx.click();
     setRunSeed((s) => s + 1);
@@ -688,7 +721,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
   const rankBadgeClass =
     hud.rank === 1
-      ? 'border-amber-300/75 text-amber-200 shadow-[0_0_14px_rgba(251,191,36,0.35)]'
+      ? 'border-amber-300/75 text-amber-200 shadow-[0_6px_14px_rgba(0,0,0,0.45)]'
       : hud.rank === 2
       ? 'border-slate-200/65 text-slate-100'
       : hud.rank === 3
@@ -696,7 +729,11 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       : 'border-white/25 text-slate-300';
 
   return (
-    <div className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#1D2D24] select-none touch-none">
+    <div
+      {...(controlMode === 'touch' ? touchHandlers : {})}
+      className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#1D2D24] select-none touch-none"
+      style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
+    >
       {/* PANORAMIC SUNLIT WATERFALL GARDEN BACKDROP (Behind Transparent WebGL Canvas) */}
       <img
         ref={backdropImgRef}
@@ -715,17 +752,14 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       />
 
       {/* FULL-BLEED 60 FPS TRUE-3D WEBGL MARBLE RACING CANVAS */}
-      <canvas
-        ref={canvasRef}
-        onPointerDown={handleCanvasPointerDown}
-        onPointerMove={handleCanvasPointerMove}
-        onPointerUp={handleCanvasPointerEnd}
-        onPointerCancel={handleCanvasPointerEnd}
-        className="relative z-10 w-full h-full block touch-none"
-      />
+      <canvas ref={canvasRef} className="relative z-10 w-full h-full block touch-none" />
+      {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
 
       {/* FLOATING DARK-FROSTED GOLD-RIMMED TOP HUD */}
-      <header className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))] space-y-1.5">
+      <header
+        data-hud-control="true"
+        className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))] space-y-1.5"
+      >
         {/* Row 1: Back + Logo + Two-line MARBLE RUSH + Lv.X + ? */}
         <div className="pointer-events-auto flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -762,8 +796,18 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                   : `Lv. ${levelCfg.level}`}
               </span>
             </div>
+            <SoundHudButton
+              muted={Boolean(activeProgress.soundMuted)}
+              onToggle={handleToggleSound}
+              sizeClass="w-8 h-8"
+            />
+            <PauseHudButton
+              onClick={() => setModalMode('pause')}
+              sizeClass="w-8 h-8"
+              ariaLabel="Pause Marble Rush"
+            />
             <HelpGuideButton
-              onClick={() => setShowHowToPlay(true)}
+              onClick={() => setModalMode('guide')}
               sizeClass="w-8 h-8 text-sm"
               ariaLabel="Marble Rush How to Play"
             />
@@ -802,6 +846,30 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
             </span>
           </div>
         </div>
+
+        {/* Compact Non-Blocking Boost Charge Strip in Full-Screen Touch Mode */}
+        {controlMode === 'touch' && (
+          <div className="flex justify-center">
+            <div className="inline-flex items-center gap-2 rounded-full bg-slate-950/80 border border-amber-300/35 px-3 py-0.5">
+              <div className="w-16 h-1.5 rounded-full bg-white/15 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-100"
+                  style={{
+                    width: `${boostPct}%`,
+                    background: boostReady ? '#34D399' : '#DAB36C',
+                  }}
+                />
+              </div>
+              <span
+                className={`text-[9.5px] font-black tracking-wider uppercase tabular-nums ${
+                  boostReady ? 'text-emerald-300' : 'text-amber-200/80'
+                }`}
+              >
+                {hud.boostActive ? 'BOOSTING' : boostReady ? 'BOOST READY' : `BOOST ${boostPct}%`}
+              </span>
+            </div>
+          </div>
+        )}
       </header>
 
       <LevelTwistBanner
@@ -822,118 +890,127 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
         </div>
       )}
 
-      {/* BOTTOM TACTILE STEER & TURBO BOOST CONTROLS */}
-      <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))] flex items-end justify-between">
-        {/* Bottom-Left Smooth Dual Steering Pad (< | >) */}
+      {/* Auto-fading full-screen gesture hint OR optional Classic Arrow Buttons */}
+      {controlMode === 'touch' ? (
+        <TouchControlHint
+          text="DRAG ANYWHERE TO STEER • SWIPE UP TO BOOST"
+          visible={hintVisible && !showHowToPlay && !outcome}
+        />
+      ) : (
         <div
-          ref={steerPadContainerRef}
-          onPointerDown={handlePadPointerDown}
-          onPointerMove={handlePadPointerMove}
-          onPointerUp={handlePadPointerUp}
-          onPointerCancel={handlePadPointerUp}
-          role="group"
-          aria-label="Marble steer controls"
-          className="pointer-events-auto touch-none flex items-center gap-2 p-1.5 rounded-[22px] bg-slate-950/55 backdrop-blur-md border border-amber-300/35 shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
+          data-hud-control="true"
+          className="pointer-events-none absolute bottom-0 inset-x-0 z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))] flex items-end justify-between"
         >
+          {/* Bottom-Left Smooth Dual Steering Pad (< | >) */}
           <div
-            className={`w-[58px] h-[52px] rounded-2xl border-2 flex items-center justify-center transition-all ${
-              activeSteerUI === -1
-                ? 'border-amber-200 bg-amber-500/45 shadow-[0_0_18px_rgba(251,191,36,0.65)] scale-95'
-                : 'border-[#C6933E]/70 bg-gradient-to-b from-[#4B3621]/92 to-[#1D140B]/95 shadow-[inset_0_1px_2px_rgba(255,255,255,0.2)]'
-            }`}
+            ref={steerPadContainerRef}
+            data-hud-control="true"
+            onPointerDown={handlePadPointerDown}
+            onPointerMove={handlePadPointerMove}
+            onPointerUp={handlePadPointerUp}
+            onPointerCancel={handlePadPointerUp}
+            role="group"
+            aria-label="Marble steer controls"
+            className="pointer-events-auto touch-none flex items-center gap-2 p-1.5 rounded-[22px] bg-slate-950/55 backdrop-blur-md border border-amber-300/35 shadow-[0_8px_24px_rgba(0,0,0,0.65)]"
           >
-            <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none" aria-hidden="true">
-              <path
-                d="M15 5 L8 12 L15 19"
-                stroke="#FEF3C7"
-                strokeWidth="3.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-
-          <div
-            className={`w-[58px] h-[52px] rounded-2xl border-2 flex items-center justify-center transition-all ${
-              activeSteerUI === 1
-                ? 'border-amber-200 bg-amber-500/45 shadow-[0_0_18px_rgba(251,191,36,0.65)] scale-95'
-                : 'border-[#C6933E]/70 bg-gradient-to-b from-[#4B3621]/92 to-[#1D140B]/95 shadow-[inset_0_1px_2px_rgba(255,255,255,0.2)]'
-            }`}
-          >
-            <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none" aria-hidden="true">
-              <path
-                d="M9 5 L16 12 L9 19"
-                stroke="#FEF3C7"
-                strokeWidth="3.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
-        </div>
-
-        {/* Bottom-Right Beveled Golden BOOST Button with Live Radial Charge Meter */}
-        <div className="pointer-events-auto relative w-[86px] h-[86px] flex items-center justify-center">
-          <svg
-            viewBox="0 0 84 84"
-            className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
-            aria-hidden="true"
-          >
-            <circle
-              cx="42"
-              cy="42"
-              r={boostRadius}
-              stroke="rgba(15, 23, 36, 0.72)"
-              strokeWidth="6.5"
-              fill="none"
-            />
-            <circle
-              cx="42"
-              cy="42"
-              r={boostRadius}
-              stroke={boostReady ? '#34D399' : '#F59E0B'}
-              strokeWidth="5.5"
-              strokeLinecap="round"
-              strokeDasharray={boostCircumference}
-              strokeDashoffset={boostDashOffset}
-              fill="none"
-              style={{
-                filter: boostReady ? 'drop-shadow(0 0 8px rgba(52, 211, 153, 0.85))' : undefined,
-              }}
-            />
-          </svg>
-
-          <button
-            type="button"
-            onPointerDown={(e) => {
-              e.preventDefault();
-              handleTriggerBoost();
-            }}
-            aria-label="Activate turbo boost"
-            className={`touch-none select-none w-[66px] h-[66px] rounded-full border-2 flex flex-col items-center justify-center transition-all ${
-              boostReady
-                ? boostPressedUI
-                  ? 'border-[#FFFBEB] scale-95 shadow-[0_0_28px_rgba(250,204,21,0.95)]'
-                  : 'border-[#FEF08A] shadow-[0_8px_22px_rgba(0,0,0,0.68),0_0_20px_rgba(52,211,153,0.65)]'
-                : 'border-amber-200/35 opacity-75 shadow-[0_6px_16px_rgba(0,0,0,0.6)]'
-            }`}
-            style={{
-              background: boostReady
-                ? 'radial-gradient(circle at 32% 28%, #FFFBEB 0%, #FACC15 36%, #D97706 78%, #78350F 100%)'
-                : 'radial-gradient(circle at 32% 28%, #9CA3AF 0%, #57534E 55%, #292524 100%)',
-            }}
-          >
-            <DoubleRightChevronSvg dark={boostReady} />
-            <span
-              className={`font-display text-[13.5px] font-black uppercase tracking-wider leading-none -mt-0.5 ${
-                boostReady ? 'text-[#2B1403]' : 'text-amber-100/80'
+            <div
+              className={`w-[58px] h-[52px] rounded-2xl border-2 flex items-center justify-center transition-all ${
+                activeSteerUI === -1
+                  ? 'border-amber-200 bg-amber-500/45 shadow-[0_4px_12px_rgba(0,0,0,0.5)] scale-95'
+                  : 'border-[#C6933E]/70 bg-gradient-to-b from-[#4B3621]/92 to-[#1D140B]/95 shadow-[inset_0_1px_2px_rgba(255,255,255,0.2)]'
               }`}
             >
-              BOOST
-            </span>
-          </button>
+              <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none" aria-hidden="true">
+                <path
+                  d="M15 5 L8 12 L15 19"
+                  stroke="#FEF3C7"
+                  strokeWidth="3.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+
+            <div
+              className={`w-[58px] h-[52px] rounded-2xl border-2 flex items-center justify-center transition-all ${
+                activeSteerUI === 1
+                  ? 'border-amber-200 bg-amber-500/45 shadow-[0_4px_12px_rgba(0,0,0,0.5)] scale-95'
+                  : 'border-[#C6933E]/70 bg-gradient-to-b from-[#4B3621]/92 to-[#1D140B]/95 shadow-[inset_0_1px_2px_rgba(255,255,255,0.2)]'
+              }`}
+            >
+              <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none" aria-hidden="true">
+                <path
+                  d="M9 5 L16 12 L9 19"
+                  stroke="#FEF3C7"
+                  strokeWidth="3.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+          </div>
+
+          {/* Bottom-Right Beveled Golden BOOST Button with Live Radial Charge Meter */}
+          <div className="pointer-events-auto relative w-[86px] h-[86px] flex items-center justify-center">
+            <svg
+              viewBox="0 0 84 84"
+              className="pointer-events-none absolute inset-0 w-full h-full -rotate-90"
+              aria-hidden="true"
+            >
+              <circle
+                cx="42"
+                cy="42"
+                r={boostRadius}
+                stroke="rgba(15, 23, 36, 0.72)"
+                strokeWidth="6.5"
+                fill="none"
+              />
+              <circle
+                cx="42"
+                cy="42"
+                r={boostRadius}
+                stroke={boostReady ? '#34D399' : '#F59E0B'}
+                strokeWidth="5.5"
+                strokeLinecap="round"
+                strokeDasharray={boostCircumference}
+                strokeDashoffset={boostDashOffset}
+                fill="none"
+              />
+            </svg>
+
+            <button
+              type="button"
+              data-hud-control="true"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                handleTriggerBoost();
+              }}
+              aria-label="Activate turbo boost"
+              className={`touch-none select-none w-[66px] h-[66px] rounded-full border-2 flex flex-col items-center justify-center transition-all ${
+                boostReady
+                  ? boostPressedUI
+                    ? 'border-[#FFFBEB] scale-95 shadow-[0_6px_16px_rgba(0,0,0,0.68)]'
+                    : 'border-[#FEF08A] shadow-[0_8px_22px_rgba(0,0,0,0.68)]'
+                  : 'border-amber-200/35 opacity-75 shadow-[0_6px_16px_rgba(0,0,0,0.6)]'
+              }`}
+              style={{
+                background: boostReady
+                  ? 'radial-gradient(circle at 32% 28%, #FFFBEB 0%, #FACC15 36%, #D97706 78%, #78350F 100%)'
+                  : 'radial-gradient(circle at 32% 28%, #9CA3AF 0%, #57534E 55%, #292524 100%)',
+              }}
+            >
+              <DoubleRightChevronSvg dark={boostReady} />
+              <span
+                className={`font-display text-[13.5px] font-black uppercase tracking-wider leading-none -mt-0.5 ${
+                  boostReady ? 'text-[#2B1403]' : 'text-amber-100/80'
+                }`}
+              >
+                BOOST
+              </span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* FRAMELESS SPATIAL VICTORY / DEFEAT OVERLAY (ZERO XP) */}
       {outcome && (
@@ -1028,7 +1105,14 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       )}
 
       {showHowToPlay && (
-        <HowToPlayModal gameId="marblerush" onClose={() => setShowHowToPlay(false)} />
+        <HowToPlayModal
+          gameId="marblerush"
+          titleOverride={modalMode === 'pause' ? 'PAUSED' : undefined}
+          soundMuted={Boolean(activeProgress.soundMuted)}
+          onToggleSound={handleToggleSound}
+          onExitMatch={onExit}
+          onClose={() => setModalMode(null)}
+        />
       )}
     </div>
   );

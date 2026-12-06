@@ -17,12 +17,14 @@ import {
   pickSmartTimeoutNumber,
   rollBotThinkDurationMs,
 } from './bingoTurnEngine';
-import { BingoMatchState, BingoParticipantState } from '../../types/game';
+import { BingoMatchState, BingoParticipantState, GameRoom } from '../../types/game';
 import { AvatarSvg } from '../../assets/svg/AnimalAvatars';
 import { GemIcon, PadlockIcon } from '../../assets/svg/Icons';
 import { NinjaPlayLogo } from '../../assets/svg/BrandAndIcons';
-import { BackRoundButton } from '../../components/HudChrome';
+import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
+import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
+import { asArray, asRecord, normalizeBingoMatchState } from '../../utils/rtdbSafe';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
@@ -102,20 +104,47 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   onProgressTick,
   onSelectNextLevel,
 }) => {
+  const { progress: ctxProgress, updateProgress } = useGameContext();
+  const activeProgress = ctxProgress ?? progress;
   const levelConfig = useMemo(() => getBingo25Level(level), [level]);
   const { burstCenter } = useParticleBurst();
 
-  const [match, setMatch] = useState<BingoMatchState>(() =>
-    room?.matchState
-      ? room.matchState
-      : createInitialSoloBingoMatch(
-          level,
-          progress.playerId,
-          progress.playerName,
-          progress.avatarId,
-          rivalMode
-        )
-  );
+  const isMultiplayer = Boolean(room);
+  const [liveRoom, setLiveRoom] = useState<GameRoom | null>(room ?? null);
+  const [match, setMatch] = useState<BingoMatchState>(() => {
+    const normalized = room?.matchState ? normalizeBingoMatchState(room.matchState) : undefined;
+    if (normalized) return normalized;
+    if (room) {
+      return {
+        matchId: `pending_${room.code}`,
+        level,
+        twist: levelConfig.twist,
+        turnSeconds: levelConfig.turnSeconds,
+        targetLinesNeeded: levelConfig.targetLinesNeeded,
+        frozenUnlocked: false,
+        calledNumbers: [],
+        turnIndex: 0,
+        currentTurnIndex: 0,
+        currentTurnUid: '',
+        turnOrder: [],
+        turnStartedAt: Date.now(),
+        doubleCallRemaining: 1,
+        bonusGemNumbers: [],
+        lockedCenterNumber: null,
+        participants: [],
+        players: {},
+        winners: [],
+        winnerId: null,
+      };
+    }
+    return createInitialSoloBingoMatch(
+      level,
+      progress.playerId,
+      progress.playerName,
+      progress.avatarId,
+      rivalMode
+    );
+  });
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(() => levelConfig.turnSeconds);
   const [isUrgentTime, setIsUrgentTime] = useState<boolean>(false);
@@ -123,10 +152,18 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const [bonusPopTile, setBonusPopTile] = useState<number | null>(null);
   const [bonusGemsCollected, setBonusGemsCollected] = useState<number>(0);
   const [tickerText, setTickerText] = useState<string>('Your turn • Tap any number');
-  const [showHowToPlay, setShowHowToPlay] = useState<boolean>(() => !hasSeenTutorial('bingo25'));
+  const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
+    hasSeenTutorial('bingo25') ? null : 'guide'
+  );
+  const showHowToPlay = modalMode !== null;
   const [phaseUi, setPhaseUi] = useState<BingoTurnPhase>(() =>
     hasSeenTutorial('bingo25') ? 'PLAYER_TURN' : 'PAUSED'
   );
+
+  const handleToggleSound = useCallback(() => {
+    const muted = sfx.toggleMute();
+    updateProgress?.((prev) => ({ ...prev, soundMuted: muted }));
+  }, [updateProgress]);
 
   // Authoritative synchronized state-machine refs (60 FPS smooth ring + pause-safe timers)
   const matchRef = useRef<BingoMatchState>(match);
@@ -144,31 +181,72 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   pausedRef.current = showHowToPlay;
   const resultDispatchedRef = useRef<boolean>(false);
   const radialCircleRef = useRef<SVGCircleElement | null>(null);
-  const roomRef = useRef(room);
-  roomRef.current = room;
+  const roomRef = useRef<GameRoom | null>(liveRoom);
+  roomRef.current = liveRoom;
+  const lastPointerTileRef = useRef<{ num: number; at: number } | null>(null);
+  const lastPointerCallAtRef = useRef<number>(0);
+
+  const safeParticipants = useMemo(
+    () => asArray<BingoParticipantState>(match.participants),
+    [match.participants]
+  );
+  const safeCalledNumbers = useMemo(
+    () => asArray<number>(match.calledNumbers),
+    [match.calledNumbers]
+  );
+  const safeBonusGemNumbers = useMemo(
+    () => asArray<number>(match.bonusGemNumbers),
+    [match.bonusGemNumbers]
+  );
+  const safeTurnOrder = useMemo(() => {
+    const order = asArray<string>(match.turnOrder);
+    return order.length > 0 ? order : safeParticipants.map((p) => p.id);
+  }, [match.turnOrder, safeParticipants]);
+  const safeWinners = useMemo(() => asArray<string>(match.winners), [match.winners]);
+  const safeRoomPlayers = useMemo(
+    () => asArray((liveRoom ?? room)?.players),
+    [liveRoom, room]
+  );
+  const safeWinnerId = match.winnerId ?? safeWinners[0] ?? null;
 
   const myParticipant =
-    match.participants.find((p) => p.id === progress.playerId) ?? match.participants[0];
+    safeParticipants.find((p) => p.id === progress.playerId) ?? safeParticipants[0];
+  const activeTurnUid =
+    match.currentTurnUid ||
+    (safeTurnOrder.length > 0
+      ? safeTurnOrder[(match.currentTurnIndex ?? match.turnIndex ?? 0) % safeTurnOrder.length]
+      : '');
   const activeParticipant =
-    match.participants[match.turnIndex % match.participants.length];
-  const calledSet = useMemo(() => new Set(match.calledNumbers), [match.calledNumbers]);
+    safeParticipants.find((p) => p.id === activeTurnUid) ??
+    (safeParticipants.length > 0
+      ? safeParticipants[(match.turnIndex ?? 0) % safeParticipants.length]
+      : undefined);
+  const calledSet = useMemo(() => new Set(safeCalledNumbers), [safeCalledNumbers]);
   const targetLines = match.targetLinesNeeded ?? levelConfig.targetLinesNeeded;
-  const anyLineCompleted = match.participants.some((p) => p.linesCount >= 1);
+  const anyLineCompleted = safeParticipants.some((p) => (p.linesCount ?? 0) >= 1);
+
+  const isSyncingMultiplayer =
+    isMultiplayer &&
+    (safeTurnOrder.length === 0 ||
+      safeParticipants.length === 0 ||
+      !myParticipant ||
+      asArray(myParticipant.board).length === 0);
 
   const effectiveLockedNumber =
-    match.lockedCenterNumber === null
+    match.lockedCenterNumber === null || match.lockedCenterNumber === undefined
       ? null
       : match.twist === 'Frozen Center'
       ? anyLineCompleted
         ? null
         : match.lockedCenterNumber
-      : match.twist === 'Locked Center' && match.calledNumbers.length < 4
+      : match.twist === 'Locked Center' && safeCalledNumbers.length < 4
       ? match.lockedCenterNumber
       : null;
 
   const isPlayerTurnActive =
-    !match.winnerId &&
-    activeParticipant?.id === myParticipant?.id &&
+    !isSyncingMultiplayer &&
+    !safeWinnerId &&
+    Boolean(activeParticipant && myParticipant && activeParticipant.id === myParticipant.id) &&
     phaseUi !== 'RESOLVE_CALL' &&
     phaseUi !== 'MATCH_END';
 
@@ -179,11 +257,22 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
   const enterNextTurnPhase = useCallback(
     (m: BingoMatchState, syncedRemainingMs?: number) => {
-      if (m.winnerId) {
+      const mParticipants = asArray<BingoParticipantState>(m.participants);
+      const mWinners = asArray<string>(m.winners);
+      if (m.winnerId || mWinners[0]) {
         setPhaseSafe('MATCH_END');
         return;
       }
-      const nextActive = m.participants[m.turnIndex % m.participants.length];
+      if (mParticipants.length === 0) return;
+
+      const mTurnOrder = asArray<string>(m.turnOrder);
+      const mIdx = Math.max(0, Number(m.currentTurnIndex ?? m.turnIndex ?? 0) || 0);
+      const activeUid =
+        m.currentTurnUid ||
+        (mTurnOrder.length > 0 ? mTurnOrder[mIdx % mTurnOrder.length] : '');
+      const nextActive =
+        mParticipants.find((p) => p.id === activeUid) ??
+        mParticipants[mIdx % mParticipants.length];
       if (!nextActive) return;
 
       const baseTurnSec = Math.max(4, m.turnSeconds || levelConfig.turnSeconds || 5);
@@ -225,14 +314,23 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   useEffect(() => {
     if (!room?.code) return;
     const unsub = backend.subscribeRoom(room.code, (updated) => {
-      const nextMatch = updated?.matchState;
+      if (!updated) return;
+      roomRef.current = updated;
+      setLiveRoom(updated);
+      const nextMatch = normalizeBingoMatchState(updated.matchState);
       if (!nextMatch) return;
+
       const prev = matchRef.current;
+      const prevCalled = asArray<number>(prev.calledNumbers);
+      const nextCalled = asArray<number>(nextMatch.calledNumbers);
       const changed =
-        nextMatch.calledNumbers.length !== prev.calledNumbers.length ||
-        nextMatch.turnIndex !== prev.turnIndex ||
+        prev.matchId !== nextMatch.matchId ||
+        nextCalled.length !== prevCalled.length ||
+        (nextMatch.currentTurnIndex ?? nextMatch.turnIndex) !==
+          (prev.currentTurnIndex ?? prev.turnIndex) ||
         nextMatch.doubleCallRemaining !== prev.doubleCallRemaining ||
-        nextMatch.winnerId !== prev.winnerId;
+        nextMatch.winnerId !== prev.winnerId ||
+        asArray(prev.participants).length === 0;
 
       matchRef.current = nextMatch;
       setMatch(nextMatch);
@@ -315,15 +413,20 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const commitCallNumber = useCallback(
     (num: number, caller: BingoParticipantState) => {
       const prev = matchRef.current;
-      if (prev.winnerId || prev.calledNumbers.includes(num)) return;
+      const prevCalled = asArray<number>(prev.calledNumbers);
+      const prevParticipants = asArray<BingoParticipantState>(prev.participants);
+      const prevBonusGemNumbers = asArray<number>(prev.bonusGemNumbers);
+      if (prev.winnerId || prevCalled.includes(num) || prevParticipants.length === 0) return;
 
-      const nextCalled = [...prev.calledNumbers, num];
+      const nextCalled = [...prevCalled, num];
       const nextSet = new Set(nextCalled);
 
-      const nextParticipants = prev.participants.map((p) => {
-        const lineIndices = evaluateBoardLines(p.board, nextSet);
+      const nextParticipants = prevParticipants.map((p) => {
+        const pBoard = asArray<number>(p.board);
+        const lineIndices = evaluateBoardLines(pBoard, nextSet);
         return {
           ...p,
+          board: pBoard,
           completedLineIndices: lineIndices,
           linesCount: lineIndices.length,
         };
@@ -339,7 +442,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         if (otherWinner) winnerId = otherWinner.id;
       }
 
-      const prevHuman = prev.participants.find((p) => p.id === progress.playerId);
+      const prevHuman = prevParticipants.find((p) => p.id === progress.playerId);
       const nextHuman = nextParticipants.find((p) => p.id === progress.playerId);
       const humanCompletedNewLine = Boolean(
         prevHuman && nextHuman && nextHuman.linesCount > prevHuman.linesCount
@@ -352,7 +455,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       }
 
       const hitBonusTile =
-        caller.id === progress.playerId && prev.bonusGemNumbers.includes(num);
+        caller.id === progress.playerId && prevBonusGemNumbers.includes(num);
       if (hitBonusTile) {
         setBonusGemsCollected((g) => Math.min(3, g + 1));
         setBonusPopTile(num);
@@ -360,21 +463,29 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         sfx.reward();
       }
 
-      let nextTurnIndex = prev.turnIndex;
-      let nextDoubleRemaining = prev.doubleCallRemaining;
+      const turnOrder =
+        asArray<string>(prev.turnOrder).length > 0
+          ? asArray<string>(prev.turnOrder)
+          : nextParticipants.map((p) => p.id);
+      const curIdx = Math.max(0, Number(prev.currentTurnIndex ?? prev.turnIndex ?? 0) || 0);
+      let nextTurnIndex = curIdx;
+      let nextDoubleRemaining = prev.doubleCallRemaining || 1;
 
       if (!winnerId) {
         if (prev.twist === 'Double Call' && prev.doubleCallRemaining > 1) {
           nextDoubleRemaining = prev.doubleCallRemaining - 1;
         } else {
-          nextTurnIndex = (prev.turnIndex + 1) % nextParticipants.length;
+          nextTurnIndex = (curIdx + 1) % Math.max(1, turnOrder.length);
           const upcomingIsDouble =
             prev.twist === 'Double Call' && nextCalled.length % 4 === 0;
           nextDoubleRemaining = upcomingIsDouble ? 2 : 1;
         }
       }
 
-      const nextActive = nextParticipants[nextTurnIndex % nextParticipants.length];
+      const nextTurnUid = turnOrder[nextTurnIndex % Math.max(1, turnOrder.length)] ?? '';
+      const nextActive =
+        nextParticipants.find((p) => p.id === nextTurnUid) ??
+        nextParticipants[nextTurnIndex % nextParticipants.length];
       if (winnerId) {
         setTickerText(
           winnerId === progress.playerId
@@ -388,7 +499,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       } else if (nextActive?.id === progress.playerId) {
         setTickerText(`${caller.name} called ${num} • Tap to call`);
       } else {
-        setTickerText(`${caller.name} called ${num} • ${nextActive?.name}'s turn`);
+        setTickerText(`${caller.name} called ${num} • ${nextActive?.name ?? 'Opponent'}'s turn`);
       }
 
       setJustCalledTile(num);
@@ -396,13 +507,35 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         setSelectedNumber(null);
       }
 
+      const now = Date.now();
+      const baseTurnSec = Math.max(4, prev.turnSeconds || levelConfig.turnSeconds || 5);
+      const nextPlayersMap: Record<
+        string,
+        { score?: number; linesCount?: number; ready?: boolean }
+      > = { ...asRecord(prev.players) };
+      nextParticipants.forEach((p) => {
+        nextPlayersMap[p.id] = {
+          ...(nextPlayersMap[p.id] ?? {}),
+          score: p.linesCount,
+          linesCount: p.linesCount,
+          ready: true,
+        };
+      });
+
       const updated: BingoMatchState = {
         ...prev,
         calledNumbers: nextCalled,
+        bonusGemNumbers: prevBonusGemNumbers,
         participants: nextParticipants,
+        players: nextPlayersMap,
+        turnOrder,
         turnIndex: nextTurnIndex,
-        turnStartedAt: Date.now(),
+        currentTurnIndex: nextTurnIndex,
+        currentTurnUid: nextTurnUid,
+        turnStartedAt: now,
+        turnDeadline: now + baseTurnSec * 1000,
         doubleCallRemaining: nextDoubleRemaining,
+        winners: winnerId ? [winnerId] : [],
         winnerId,
         lastCalledBy: caller.name,
         lastCalledNumber: num,
@@ -427,22 +560,22 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         });
       }
     },
-    [burstCenter, onProgressTick, progress.playerId, setPhaseSafe]
+    [burstCenter, levelConfig.targetLinesNeeded, levelConfig.turnSeconds, onProgressTick, progress.playerId, setPhaseSafe]
   );
 
   // Dispatch Win / Loss atomic ledger payout once match concludes
   useEffect(() => {
-    if (!match.winnerId || resultDispatchedRef.current) return;
+    if (!safeWinnerId || resultDispatchedRef.current) return;
     resultDispatchedRef.current = true;
     setPhaseSafe('MATCH_END');
 
-    const directHumanWon = match.winnerId === myParticipant?.id;
-    const isTeam2v2 = room?.roomFormat === 'team_2v2';
-    const myTeam = room?.players.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
-    const winnerTeam = room?.players.find((rp) => rp.id === match.winnerId)?.team;
+    const directHumanWon = safeWinnerId === myParticipant?.id;
+    const isTeam2v2 = (liveRoom ?? room)?.roomFormat === 'team_2v2';
+    const myTeam = safeRoomPlayers.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
+    const winnerTeam = safeRoomPlayers.find((rp) => rp.id === safeWinnerId)?.team;
     const humanWon = isTeam2v2 && winnerTeam ? winnerTeam === myTeam : directHumanWon;
     const myLines = myParticipant?.linesCount ?? 0;
-    const callsUsed = match.calledNumbers.length;
+    const callsUsed = safeCalledNumbers.length;
     const rawStars = callsUsed <= 16 ? 3 : callsUsed <= 20 ? 2 : 1;
 
     const meta = resolveMatchOutcomeMeta({
@@ -495,10 +628,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   }, [
     bonusGemsCollected,
     burstCenter,
-    match.calledNumbers.length,
+    liveRoom,
     match.level,
     match.matchId,
-    match.winnerId,
     myParticipant?.id,
     myParticipant?.linesCount,
     onProgressTick,
@@ -506,8 +638,10 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
     onWinLevel,
     progress,
     rivalMode,
-    room?.players,
-    room?.roomFormat,
+    room,
+    safeCalledNumbers.length,
+    safeRoomPlayers,
+    safeWinnerId,
     setPhaseSafe,
     trialContext,
   ]);
@@ -522,20 +656,38 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       lastNow = now;
       const curPhase = phaseRef.current;
       const curMatch = matchRef.current;
+      const curParticipants = asArray<BingoParticipantState>(curMatch.participants);
+      const curCalled = asArray<number>(curMatch.calledNumbers);
+      const curTurnOrder =
+        asArray<string>(curMatch.turnOrder).length > 0
+          ? asArray<string>(curMatch.turnOrder)
+          : curParticipants.map((p) => p.id);
 
-      if (!curMatch.winnerId && curPhase !== 'PAUSED' && curPhase !== 'MATCH_END') {
+      if (
+        curParticipants.length > 0 &&
+        curTurnOrder.length > 0 &&
+        !curMatch.winnerId &&
+        curPhase !== 'PAUSED' &&
+        curPhase !== 'MATCH_END'
+      ) {
         const curTurnMs = Math.max(4, curMatch.turnSeconds || 5) * 1000;
-        const someoneHasLine = curMatch.participants.some((p) => p.linesCount >= 1);
+        const someoneHasLine = curParticipants.some((p) => (p.linesCount ?? 0) >= 1);
         const curLocked =
-          curMatch.lockedCenterNumber === null
+          curMatch.lockedCenterNumber === null || curMatch.lockedCenterNumber === undefined
             ? null
             : curMatch.twist === 'Frozen Center'
             ? someoneHasLine
               ? null
               : curMatch.lockedCenterNumber
-            : curMatch.twist === 'Locked Center' && curMatch.calledNumbers.length < 4
+            : curMatch.twist === 'Locked Center' && curCalled.length < 4
             ? curMatch.lockedCenterNumber
             : null;
+        const curIdx = Math.max(0, Number(curMatch.currentTurnIndex ?? curMatch.turnIndex ?? 0) || 0);
+        const curActiveUid =
+          curMatch.currentTurnUid || curTurnOrder[curIdx % curTurnOrder.length] || '';
+        const active =
+          curParticipants.find((p) => p.id === curActiveUid) ??
+          curParticipants[curIdx % curParticipants.length];
 
         if (curPhase === 'RESOLVE_CALL') {
           resolveElapsedMsRef.current += dtMs;
@@ -544,7 +696,6 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             enterNextTurnPhase(curMatch, curTurnMs);
           }
         } else if (curPhase === 'BOT_TURN') {
-          const active = curMatch.participants[curMatch.turnIndex % curMatch.participants.length];
           const isHostAllowed = !roomRef.current || roomRef.current.hostId === progress.playerId;
 
           if (!active?.isBot) {
@@ -552,9 +703,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           } else if (isHostAllowed) {
             botElapsedMsRef.current += dtMs;
             if (botElapsedMsRef.current >= botTargetMsRef.current) {
-              const curSet = new Set(curMatch.calledNumbers);
+              const curSet = new Set(curCalled);
               const pick = chooseBotCallNumber(
-                active.board,
+                asArray<number>(active.board),
                 curSet,
                 rivalMode ? rivalMode.skillFactor : levelConfig.botIQ,
                 curLocked
@@ -564,7 +715,6 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             }
           }
         } else if (curPhase === 'PLAYER_TURN') {
-          const active = curMatch.participants[curMatch.turnIndex % curMatch.participants.length];
           if (!active || active.id !== progress.playerId) {
             enterNextTurnPhase(curMatch, curTurnMs);
           } else {
@@ -593,12 +743,12 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
             // Guarantee smooth zero-stall auto-call when turn timer expires
             if (remMs <= 0) {
-              const curSet = new Set(curMatch.calledNumbers);
+              const curSet = new Set(curCalled);
               const pre = selectedNumRef.current;
               const autoChoice =
                 pre !== null && !curSet.has(pre) && pre !== curLocked
                   ? pre
-                  : pickSmartTimeoutNumber(active.board, curSet, curLocked);
+                  : pickSmartTimeoutNumber(asArray<number>(active.board), curSet, curLocked);
               if (autoChoice !== undefined) {
                 sfx.tileCall();
                 setSelectedNumber(null);
@@ -617,7 +767,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   }, [commitCallNumber, enterNextTurnPhase, levelConfig.botIQ, progress.playerId, rivalMode]);
 
   const handleTileTap = (num: number) => {
-    if (match.winnerId || calledSet.has(num)) return;
+    if (isSyncingMultiplayer || safeWinnerId || calledSet.has(num) || !myParticipant) return;
     if (effectiveLockedNumber === num) {
       sfx.error();
       setTickerText(
@@ -648,7 +798,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
   const handleCallButton = () => {
     if (
+      isSyncingMultiplayer ||
       !isPlayerTurnActive ||
+      !myParticipant ||
       phaseRef.current !== 'PLAYER_TURN' ||
       selectedNumber === null ||
       calledSet.has(selectedNumber)
@@ -663,26 +815,64 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
   const completedLineCells = useMemo(() => {
     const set = new Set<number>();
-    myParticipant?.completedLineIndices.forEach((lineIdx) => {
-      BINGO_LINES[lineIdx].forEach((cellIdx) => set.add(cellIdx));
+    asArray<number>(myParticipant?.completedLineIndices).forEach((lineIdx) => {
+      BINGO_LINES[lineIdx]?.forEach((cellIdx) => set.add(cellIdx));
     });
     return set;
   }, [myParticipant?.completedLineIndices]);
 
-  const humanWon = match.winnerId === myParticipant?.id;
-  const winnerObj = match.participants.find((p) => p.id === match.winnerId);
-  const callsUsed = match.calledNumbers.length;
+  const humanWon = Boolean(safeWinnerId && myParticipant && safeWinnerId === myParticipant.id);
+  const winnerObj = safeParticipants.find((p) => p.id === safeWinnerId);
+  const callsUsed = safeCalledNumbers.length;
   const earnedStars = humanWon ? (callsUsed <= 16 ? 3 : callsUsed <= 20 ? 2 : 1) : 0;
 
   // Compact responsive display roster (up to 4 visible evenly spaced portraits with human prioritized)
   const visibleRoster = useMemo(() => {
-    if (match.participants.length <= 4) return match.participants;
-    const withoutMe = match.participants.filter((p) => p.id !== myParticipant?.id).slice(0, 3);
-    return myParticipant ? [myParticipant, ...withoutMe] : match.participants.slice(0, 4);
-  }, [match.participants, myParticipant]);
+    if (safeParticipants.length <= 4) return safeParticipants;
+    const withoutMe = safeParticipants.filter((p) => p.id !== myParticipant?.id).slice(0, 3);
+    return myParticipant ? [myParticipant, ...withoutMe] : safeParticipants.slice(0, 4);
+  }, [safeParticipants, myParticipant]);
+
+  if (isSyncingMultiplayer) {
+    return (
+      <div
+        className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] flex flex-col justify-between bg-[#0B0F17] p-4 select-none touch-none"
+        style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
+      >
+        <div className="flex items-center justify-between" data-hud-control="true">
+          <BackRoundButton
+            onClick={() => {
+              sfx.click();
+              onExit();
+            }}
+          />
+          <span className="px-3 py-1 rounded-full bg-[#141B28] border border-[#DAB36C]/45 text-[11px] font-extrabold text-[#F4D284] tracking-wider uppercase">
+            Room {room?.code}
+          </span>
+        </div>
+
+        <div className="my-auto mx-auto w-full max-w-[300px] rounded-3xl bg-[#121722] border border-[#DAB36C]/55 p-6 text-center shadow-[0_18px_42px_rgba(0,0,0,0.75)] space-y-3">
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-[#1B2231] border border-[#DAB36C]/45 p-1 flex items-center justify-center">
+            <NinjaPlayLogo className="w-full h-full rounded-xl" />
+          </div>
+          <h2 className="font-display font-black text-2xl tracking-wider text-embossed-gold uppercase">
+            Syncing Match...
+          </h2>
+          <p className="text-xs font-semibold text-slate-300">
+            Waiting for the live 5x5 board state from Room {room?.code}.
+          </p>
+        </div>
+
+        <div />
+      </div>
+    );
+  }
 
   return (
-    <div className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] flex flex-col justify-between overflow-hidden pt-[max(10px,env(safe-area-inset-top))] pb-[max(16px,env(safe-area-inset-bottom))] select-none">
+    <div
+      className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] flex flex-col justify-between overflow-hidden pt-[max(10px,env(safe-area-inset-top))] pb-[max(16px,env(safe-area-inset-bottom))] select-none touch-none"
+      style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
+    >
       {/* Softly Blurred Sunlit Temple Courtyard Backdrop + Warm Obsidian Vignette */}
       <img
         src="/art/courtyard-bg.jpg"
@@ -738,9 +928,19 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0" data-hud-control="true">
+          <SoundHudButton
+            muted={Boolean(activeProgress.soundMuted)}
+            onToggle={handleToggleSound}
+            sizeClass="w-8 h-8"
+          />
+          <PauseHudButton
+            onClick={() => setModalMode('pause')}
+            sizeClass="w-8 h-8"
+            ariaLabel="Pause Bingo 25"
+          />
           <HelpGuideButton
-            onClick={() => setShowHowToPlay(true)}
+            onClick={() => setModalMode('guide')}
             sizeClass="w-8 h-8 text-sm"
             ariaLabel="Bingo 25 How to Play"
           />
@@ -768,7 +968,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         <div className="flex items-start justify-around gap-1.5">
           {visibleRoster.map((p) => {
             const isTurn =
-              !match.winnerId &&
+              !safeWinnerId &&
               activeParticipant?.id === p.id &&
               phaseUi !== 'MATCH_END';
             const isHumanTurn = isTurn && p.id === progress.playerId;
@@ -844,8 +1044,8 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 <span className="mt-1 font-sans font-bold text-[10.5px] text-slate-100 truncate max-w-full leading-tight">
                   {p.name}
                 </span>
-                {room?.roomFormat === 'team_2v2' && (() => {
-                  const pTeam = room.players.find((rp) => rp.id === p.id)?.team ?? 'gold';
+                {(liveRoom ?? room)?.roomFormat === 'team_2v2' && (() => {
+                  const pTeam = safeRoomPlayers.find((rp) => rp.id === p.id)?.team ?? 'gold';
                   return (
                     <span
                       className={`mt-0.5 px-1.5 py-[1px] rounded-full text-[8px] font-black uppercase ${
@@ -893,21 +1093,35 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
           <div className="relative w-full h-full">
             <div className="grid grid-cols-5 grid-rows-5 gap-1.5 w-full h-full">
-              {myParticipant.board.map((num, idx) => {
+              {asArray<number>(myParticipant?.board).map((num, idx) => {
                 const marked = calledSet.has(num);
                 const inCompletedLine = completedLineCells.has(idx);
                 const selected = selectedNumber === num;
                 const isJustCalled = justCalledTile === num;
-                const isBonus = match.bonusGemNumbers.includes(num);
+                const isBonus = safeBonusGemNumbers.includes(num);
                 const isLockedCenter = effectiveLockedNumber === num;
 
                 return (
                   <button
                     key={num}
                     type="button"
-                    disabled={marked || Boolean(match.winnerId)}
-                    onClick={() => handleTileTap(num)}
-                    className={`relative rounded-xl font-display font-black text-[22px] sm:text-2xl tabular-nums flex items-center justify-center transition-all duration-200 ${
+                    disabled={marked || Boolean(safeWinnerId)}
+                    style={{ touchAction: 'manipulation' }}
+                    onPointerDown={(e) => {
+                      if (e.pointerType === 'mouse' && e.button !== 0) return;
+                      e.preventDefault();
+                      lastPointerTileRef.current = { num, at: performance.now() };
+                      handleTileTap(num);
+                    }}
+                    onClick={() => {
+                      const prev = lastPointerTileRef.current;
+                      if (prev && prev.num === num && performance.now() - prev.at < 500) {
+                        lastPointerTileRef.current = null;
+                        return;
+                      }
+                      handleTileTap(num);
+                    }}
+                    className={`touch-manipulation select-none relative rounded-xl font-display font-black text-[22px] sm:text-2xl tabular-nums flex items-center justify-center transition-all duration-150 ${
                       inCompletedLine
                         ? 'bg-gradient-to-b from-[#E13D52] via-[#B42437] to-[#771221] border border-[#FDA4AF]/80 text-[#FEF3C7] shadow-[inset_0_1px_1px_rgba(254,205,211,0.45),0_3px_0_#4C0519]'
                         : marked
@@ -959,7 +1173,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             </div>
 
             {/* Luminous Golden Light Beam Overlay Across Completed BINGO Lines */}
-            {myParticipant.completedLineIndices.length > 0 && (
+            {asArray<number>(myParticipant?.completedLineIndices).length > 0 && (
               <svg
                 viewBox="0 0 100 100"
                 className="pointer-events-none absolute inset-0 w-full h-full z-20"
@@ -974,7 +1188,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                     </feMerge>
                   </filter>
                 </defs>
-                {myParticipant.completedLineIndices.map((lineIdx) => {
+                {asArray<number>(myParticipant?.completedLineIndices).map((lineIdx) => {
                   const coords = getBingoLineCoords(lineIdx);
                   return (
                     <g key={lineIdx} filter="url(#bingo-beam-glow-v2)">
@@ -1043,8 +1257,21 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             <button
               type="button"
               disabled={!isPlayerTurnActive || selectedNumber === null}
-              onClick={handleCallButton}
-              className="btn-gold-glow w-full py-3 rounded-2xl text-[22px] sm:text-[24px] leading-none pr-24"
+              style={{ touchAction: 'manipulation' }}
+              onPointerDown={(e) => {
+                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                e.preventDefault();
+                lastPointerCallAtRef.current = performance.now();
+                handleCallButton();
+              }}
+              onClick={() => {
+                if (performance.now() - lastPointerCallAtRef.current < 500) {
+                  lastPointerCallAtRef.current = 0;
+                  return;
+                }
+                handleCallButton();
+              }}
+              className="btn-gold-glow touch-manipulation select-none w-full py-3 rounded-2xl text-[22px] sm:text-[24px] leading-none pr-24"
             >
               <span>
                 {!isPlayerTurnActive
@@ -1068,10 +1295,10 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       </div>
 
       {/* FRAMELESS ZERO-XP VICTORY / ROUND OVER OVERLAY */}
-      {match.winnerId && (() => {
-        const isTeam2v2 = room?.roomFormat === 'team_2v2';
-        const myTeam = room?.players.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
-        const winnerTeam = room?.players.find((rp) => rp.id === match.winnerId)?.team;
+      {safeWinnerId && myParticipant && (() => {
+        const isTeam2v2 = (liveRoom ?? room)?.roomFormat === 'team_2v2';
+        const myTeam = safeRoomPlayers.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
+        const winnerTeam = safeRoomPlayers.find((rp) => rp.id === safeWinnerId)?.team;
         const effectiveWon = isTeam2v2 && winnerTeam ? winnerTeam === myTeam : humanWon;
         const resultMeta = resolveMatchOutcomeMeta({
           gameId: 'bingo25',
@@ -1085,11 +1312,11 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           trialContext,
           rivalMode,
         });
-        const goldTeamLines = match.participants
-          .filter((p) => (room?.players.find((rp) => rp.id === p.id)?.team ?? 'gold') === 'gold')
+        const goldTeamLines = safeParticipants
+          .filter((p) => (safeRoomPlayers.find((rp) => rp.id === p.id)?.team ?? 'gold') === 'gold')
           .reduce((sum, p) => sum + p.linesCount, 0);
-        const emeraldTeamLines = match.participants
-          .filter((p) => room?.players.find((rp) => rp.id === p.id)?.team === 'emerald')
+        const emeraldTeamLines = safeParticipants
+          .filter((p) => safeRoomPlayers.find((rp) => rp.id === p.id)?.team === 'emerald')
           .reduce((sum, p) => sum + p.linesCount, 0);
 
         return (
@@ -1158,7 +1385,14 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       })()}
 
       {showHowToPlay && (
-        <HowToPlayModal gameId="bingo25" onClose={() => setShowHowToPlay(false)} />
+        <HowToPlayModal
+          gameId="bingo25"
+          titleOverride={modalMode === 'pause' ? 'PAUSED' : undefined}
+          soundMuted={Boolean(activeProgress.soundMuted)}
+          onToggleSound={handleToggleSound}
+          onExitMatch={onExit}
+          onClose={() => setModalMode(null)}
+        />
       )}
     </div>
   );

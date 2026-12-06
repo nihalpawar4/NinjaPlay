@@ -7,14 +7,22 @@ import { MonsoonLaneRenderer } from './monsoonRenderer';
 import { GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
+import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
-import { BackRoundButton } from '../../components/HudChrome';
+import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
 import { LevelTwistBanner } from '../../components/LevelTwistBanner';
 import { hasSeenTutorial } from '../../data/gameInstructions';
 import { NinjaPlayLogo } from '../../assets/svg/BrandAndIcons';
+import {
+  FloatingTouchRing,
+  TouchControlHint,
+  useAutoFadeControlHint,
+  useControlModePreference,
+  useGameTouchControls,
+} from '../../hooks/useGameTouchControls';
 
 interface HudSnapshot {
   remainingSec: number;
@@ -101,10 +109,11 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   onProgressTick,
   onSelectNextLevel,
 }) => {
-  const { progress: ctxProgress } = useGameContext();
+  const { progress: ctxProgress, updateProgress } = useGameContext();
   const activeProgress = ctxProgress ?? propProgress;
   const equippedHero = activeProgress.equippedHero;
   const equippedPet = activeProgress.equippedPet;
+  const [controlMode] = useControlModePreference();
 
   const levelCfg = useMemo(() => getMonsoonLaneLevel(level), [level]);
   const { burst, burstCenter } = useParticleBurst();
@@ -114,9 +123,17 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<MonsoonOutcome | null>(null);
-  const [showHowToPlay, setShowHowToPlay] = useState<boolean>(() => !hasSeenTutorial('monsoonlane'));
+  const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
+    hasSeenTutorial('monsoonlane') ? null : 'guide'
+  );
+  const showHowToPlay = modalMode !== null;
   const [activeMoveDir, setActiveMoveDir] = useState<-1 | 0 | 1>(0);
   const [jumpPressedUI, setJumpPressedUI] = useState(false);
+
+  const { visible: hintVisible, dismissHint } = useAutoFadeControlHint(
+    `${levelCfg.level}_${runSeed}_${controlMode}`,
+    controlMode === 'touch'
+  );
 
   const [hud, setHud] = useState<HudSnapshot>({
     remainingSec: levelCfg.timeLimitSec,
@@ -134,6 +151,13 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   const outcomeLockedRef = useRef(false);
   const pausedRef = useRef<boolean>(showHowToPlay);
   pausedRef.current = showHowToPlay;
+  const leftSwipeJumpedRef = useRef(false);
+  const swipeJumpTimerRef = useRef<number | null>(null);
+
+  const handleToggleSound = useCallback(() => {
+    const muted = sfx.toggleMute();
+    updateProgress?.((prev) => ({ ...prev, soundMuted: muted }));
+  }, [updateProgress]);
   const equippedHeroRef = useRef(equippedHero);
   equippedHeroRef.current = equippedHero;
   const runSeedRef = useRef(runSeed);
@@ -167,8 +191,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       if (!updated) return;
       setLiveRoom(updated);
       const match = updated.monsoonLaneMatch;
-      if (match?.packets && engineRef.current) {
-        engineRef.current.applyRemotePackets(match.packets, activeProgress.playerId);
+      const safePackets = asRecord(match?.packets);
+      if (Object.keys(safePackets).length > 0 && engineRef.current) {
+        engineRef.current.applyRemotePackets(safePackets, activeProgress.playerId);
       }
       if (
         match?.status === 'finished' &&
@@ -178,8 +203,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         !outcomeLockedRef.current
       ) {
         const isTeam2v2 = updated.roomFormat === 'team_2v2';
-        const myTeam = updated.players.find((p) => p.id === activeProgress.playerId)?.team;
-        const winnerTeam = updated.players.find((p) => p.id === match.winnerId)?.team;
+        const roomPlayers = asArray(updated.players);
+        const myTeam = roomPlayers.find((p) => p.id === activeProgress.playerId)?.team;
+        const winnerTeam = roomPlayers.find((p) => p.id === match.winnerId)?.team;
         const wonByTeammate = Boolean(isTeam2v2 && myTeam && winnerTeam && myTeam === winnerTeam);
         engineRef.current.forceExternalFinish(wonByTeammate);
       }
@@ -439,6 +465,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
     rafId = window.requestAnimationFrame(frame);
 
     return () => {
+      if (swipeJumpTimerRef.current !== null) {
+        window.clearTimeout(swipeJumpTimerRef.current);
+      }
       window.cancelAnimationFrame(rafId);
       ren.dispose();
       engineRef.current = null;
@@ -457,6 +486,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         e.code === 'ArrowRight' ||
         e.code === 'KeyD'
       ) {
+        dismissHint();
         pressedKeysRef.current.add(e.code);
         syncDirectionToEngine();
       } else if (
@@ -464,6 +494,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         !e.repeat
       ) {
         e.preventDefault();
+        dismissHint();
         setJumpPressedUI(true);
         engineRef.current?.pressJump();
       }
@@ -490,7 +521,51 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [syncDirectionToEngine]);
+  }, [dismissHint, syncDirectionToEngine]);
+
+  const { ring, handlers: touchHandlers } = useGameTouchControls<HTMLDivElement>({
+    disabled: controlMode !== 'touch' || showHowToPlay || Boolean(outcome),
+    maxRadius: 16,
+    recenterDistance: 28,
+    classifyPointer: (relX) => (relX <= 0.55 ? 'primary' : 'secondary'),
+    onAnyInput: dismissHint,
+    onPrimaryStart: () => {
+      leftSwipeJumpedRef.current = false;
+    },
+    onPrimaryMove: ({ dx, originY, clientY }) => {
+      const deadzone = 8;
+      const dir: -1 | 0 | 1 = dx < -deadzone ? -1 : dx > deadzone ? 1 : 0;
+      if (touchDirRef.current !== dir) {
+        touchDirRef.current = dir;
+        syncDirectionToEngine();
+      }
+      if (!leftSwipeJumpedRef.current && originY - clientY >= 38) {
+        leftSwipeJumpedRef.current = true;
+        setJumpPressedUI(true);
+        engineRef.current?.pressJump();
+        if (swipeJumpTimerRef.current !== null) {
+          window.clearTimeout(swipeJumpTimerRef.current);
+        }
+        swipeJumpTimerRef.current = window.setTimeout(() => {
+          setJumpPressedUI(false);
+          engineRef.current?.releaseJump();
+        }, 160);
+      }
+    },
+    onPrimaryEnd: () => {
+      leftSwipeJumpedRef.current = false;
+      touchDirRef.current = 0;
+      syncDirectionToEngine();
+    },
+    onSecondaryDown: () => {
+      setJumpPressedUI(true);
+      engineRef.current?.pressJump();
+    },
+    onSecondaryEnd: () => {
+      setJumpPressedUI(false);
+      engineRef.current?.releaseJump();
+    },
+  });
 
   // Multi-touch seamless directional pad slide (< | >)
   const updateDirectionFromPadX = (clientX: number) => {
@@ -559,12 +634,20 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   const isUrgent = hud.remainingSec <= 10;
 
   return (
-    <div className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#0E181E] select-none touch-none">
+    <div
+      {...(controlMode === 'touch' ? touchHandlers : {})}
+      className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#0E181E] select-none touch-none"
+      style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
+    >
       {/* FULL-BLEED 60 FPS COURTYARD PLATFORMER CANVAS */}
       <canvas ref={canvasRef} className="w-full h-full block touch-none" />
+      {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
 
       {/* FLOATING DARK-FROSTED GOLD-RIMMED TOP HUD */}
-      <header className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))] space-y-1.5">
+      <header
+        data-hud-control="true"
+        className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))] space-y-1.5"
+      >
         {/* Row 1: Back + Logo + MONSOON LANE + Lv.X + ? */}
         <div className="pointer-events-auto flex items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -601,8 +684,18 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                   : `Lv. ${levelCfg.level}`}
               </span>
             </div>
+            <SoundHudButton
+              muted={Boolean(activeProgress.soundMuted)}
+              onToggle={handleToggleSound}
+              sizeClass="w-8 h-8"
+            />
+            <PauseHudButton
+              onClick={() => setModalMode('pause')}
+              sizeClass="w-8 h-8"
+              ariaLabel="Pause Monsoon Lane"
+            />
             <HelpGuideButton
-              onClick={() => setShowHowToPlay(true)}
+              onClick={() => setModalMode('guide')}
               sizeClass="w-8 h-8 text-sm"
               ariaLabel="Monsoon Lane How to Play"
             />
@@ -678,79 +771,91 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         triggerKey={`${levelCfg.level}_${runSeed}`}
       />
 
-      {/* FLOATING BOTTOM CORNER CONTROLS (Multi-Touch Run Slide + Jump) */}
-      <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))] flex items-end justify-between">
-        {/* Bottom-Left Ergonomic Dual Run Slide Pad (< and >) */}
+      {/* Auto-fading full-screen gesture hint OR optional Classic Arrow Buttons */}
+      {controlMode === 'touch' ? (
+        <TouchControlHint
+          text="SLIDE LEFT TO MOVE • TAP RIGHT TO JUMP"
+          visible={hintVisible && !showHowToPlay && !outcome}
+        />
+      ) : (
         <div
-          ref={leftPadRef}
-          onPointerDown={handlePadPointerDown}
-          onPointerMove={handlePadPointerMove}
-          onPointerUp={handlePadPointerUp}
-          onPointerCancel={handlePadPointerUp}
-          role="group"
-          aria-label="Run direction controls"
-          className="pointer-events-auto flex items-center gap-2.5 touch-none select-none"
+          data-hud-control="true"
+          className="pointer-events-none absolute bottom-0 inset-x-0 z-20 px-4 pb-[max(16px,env(safe-area-inset-bottom))] flex items-end justify-between"
         >
+          {/* Bottom-Left Ergonomic Dual Run Slide Pad (< and >) */}
           <div
-            className={`w-[62px] h-[54px] rounded-2xl border-2 flex items-center justify-center backdrop-blur-md transition-all ${
-              activeMoveDir === -1
-                ? 'border-amber-200 bg-amber-500/40 shadow-[0_4px_12px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.22)] scale-95'
-                : 'border-[#C6933E]/70 bg-gradient-to-b from-[#3A2D1E]/90 to-[#18120B]/92 shadow-[0_6px_16px_rgba(0,0,0,0.65)]'
-            }`}
+            ref={leftPadRef}
+            data-hud-control="true"
+            onPointerDown={handlePadPointerDown}
+            onPointerMove={handlePadPointerMove}
+            onPointerUp={handlePadPointerUp}
+            onPointerCancel={handlePadPointerUp}
+            role="group"
+            aria-label="Run direction controls"
+            className="pointer-events-auto flex items-center gap-2.5 touch-none select-none"
           >
-            <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none">
-              <path
-                d="M15 5 L8 12 L15 19"
-                stroke="#FEF3C7"
-                strokeWidth="3.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            <div
+              className={`w-[62px] h-[54px] rounded-2xl border-2 flex items-center justify-center backdrop-blur-md transition-all ${
+                activeMoveDir === -1
+                  ? 'border-amber-200 bg-amber-500/40 shadow-[0_4px_12px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.22)] scale-95'
+                  : 'border-[#C6933E]/70 bg-gradient-to-b from-[#3A2D1E]/90 to-[#18120B]/92 shadow-[0_6px_16px_rgba(0,0,0,0.65)]'
+              }`}
+            >
+              <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none">
+                <path
+                  d="M15 5 L8 12 L15 19"
+                  stroke="#FEF3C7"
+                  strokeWidth="3.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
+
+            <div
+              className={`w-[62px] h-[54px] rounded-2xl border-2 flex items-center justify-center backdrop-blur-md transition-all ${
+                activeMoveDir === 1
+                  ? 'border-amber-200 bg-amber-500/40 shadow-[0_4px_12px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.22)] scale-95'
+                  : 'border-[#C6933E]/70 bg-gradient-to-b from-[#3A2D1E]/90 to-[#18120B]/92 shadow-[0_6px_16px_rgba(0,0,0,0.65)]'
+              }`}
+            >
+              <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none">
+                <path
+                  d="M9 5 L16 12 L9 19"
+                  stroke="#FEF3C7"
+                  strokeWidth="3.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </div>
           </div>
 
-          <div
-            className={`w-[62px] h-[54px] rounded-2xl border-2 flex items-center justify-center backdrop-blur-md transition-all ${
-              activeMoveDir === 1
-                ? 'border-amber-200 bg-amber-500/40 shadow-[0_4px_12px_rgba(0,0,0,0.5),inset_0_1px_0_rgba(255,255,255,0.22)] scale-95'
-                : 'border-[#C6933E]/70 bg-gradient-to-b from-[#3A2D1E]/90 to-[#18120B]/92 shadow-[0_6px_16px_rgba(0,0,0,0.65)]'
+          {/* Bottom-Right Beveled Golden JUMP Button (Independent Multi-Touch) */}
+          <button
+            type="button"
+            data-hud-control="true"
+            onPointerDown={handleJumpPointerDown}
+            onPointerUp={handleJumpPointerUp}
+            onPointerCancel={handleJumpPointerUp}
+            aria-label="Jump and double-jump"
+            className={`pointer-events-auto touch-none select-none w-[76px] h-[76px] rounded-full border-2 flex flex-col items-center justify-center transition-all ${
+              jumpPressedUI
+                ? 'border-[#FFFBEB] scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.65),inset_0_2px_4px_rgba(0,0,0,0.25)]'
+                : 'border-[#FDE68A]/85 shadow-[0_10px_24px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.3)]'
             }`}
+            style={{
+              background:
+                'radial-gradient(circle at 32% 28%, #FFFBEB 0%, #FACC15 35%, #D97706 78%, #78350F 100%)',
+            }}
           >
-            <svg viewBox="0 0 24 24" className="w-7 h-7" fill="none">
-              <path
-                d="M9 5 L16 12 L9 19"
-                stroke="#FEF3C7"
-                strokeWidth="3.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </div>
+            <DoubleUpChevronSvg />
+            <span className="font-display text-[17px] font-black uppercase tracking-wider text-[#2B1403] leading-none -mt-0.5">
+              JUMP
+            </span>
+          </button>
         </div>
-
-        {/* Bottom-Right Beveled Golden JUMP Button (Independent Multi-Touch) */}
-        <button
-          type="button"
-          onPointerDown={handleJumpPointerDown}
-          onPointerUp={handleJumpPointerUp}
-          onPointerCancel={handleJumpPointerUp}
-          aria-label="Jump and double-jump"
-          className={`pointer-events-auto touch-none select-none w-[76px] h-[76px] rounded-full border-2 flex flex-col items-center justify-center transition-all ${
-            jumpPressedUI
-              ? 'border-[#FFFBEB] scale-95 shadow-[0_4px_14px_rgba(0,0,0,0.65),inset_0_2px_4px_rgba(0,0,0,0.25)]'
-              : 'border-[#FDE68A]/85 shadow-[0_10px_24px_rgba(0,0,0,0.58),inset_0_1px_0_rgba(255,255,255,0.3)]'
-          }`}
-          style={{
-            background:
-              'radial-gradient(circle at 32% 28%, #FFFBEB 0%, #FACC15 35%, #D97706 78%, #78350F 100%)',
-          }}
-        >
-          <DoubleUpChevronSvg />
-          <span className="font-display text-[17px] font-black uppercase tracking-wider text-[#2B1403] leading-none -mt-0.5">
-            JUMP
-          </span>
-        </button>
-      </div>
+      )}
 
       {/* FRAMELESS SPATIAL VICTORY / DEFEAT OVERLAY */}
       {outcome && (
@@ -847,7 +952,14 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       )}
 
       {showHowToPlay && (
-        <HowToPlayModal gameId="monsoonlane" onClose={() => setShowHowToPlay(false)} />
+        <HowToPlayModal
+          gameId="monsoonlane"
+          titleOverride={modalMode === 'pause' ? 'PAUSED' : undefined}
+          soundMuted={Boolean(activeProgress.soundMuted)}
+          onToggleSound={handleToggleSound}
+          onExitMatch={onExit}
+          onClose={() => setModalMode(null)}
+        />
       )}
     </div>
   );

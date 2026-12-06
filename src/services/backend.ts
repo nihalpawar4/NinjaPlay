@@ -33,6 +33,7 @@ import {
   presenceService,
   sanitizeForRtdb,
 } from './presenceService';
+import { asArray } from '../utils/rtdbSafe';
 import { GAMES_CATALOG } from '../games/registry';
 import {
   get,
@@ -1018,12 +1019,17 @@ class NinjaBackendService {
     return updated;
   }
 
-  public async updateRoom(room: GameRoom): Promise<void> {
+  public async updateRoom(room: GameRoom, throwOnError = false): Promise<void> {
     const stamped = { ...room, updatedAt: Date.now() };
     this.writeCacheRoom(stamped);
-    await update(ref(rtdb, `rooms/${room.code}`), toRtdbRoomPayload(stamped)).catch((err) => {
+    try {
+      await update(ref(rtdb, `rooms/${room.code}`), toRtdbRoomPayload(stamped));
+    } catch (err) {
       console.error(`[RTDB RoomUpdate] rooms/${room.code}:`, err);
-    });
+      if (throwOnError) {
+        throw err instanceof Error ? err : new Error('Failed to sync room state.');
+      }
+    }
   }
 
   public async togglePlayerReady(code: string, playerId: string): Promise<GameRoom | null> {
@@ -1091,11 +1097,17 @@ class NinjaBackendService {
     } catch {
       // ignore
     }
-    if (!room || room.players.length < 2) return null;
+    const roomPlayers = asArray(room?.players);
+    if (!room || roomPlayers.length < 2) return null;
+
+    const now = Date.now();
+    const turnOrder = roomPlayers.map((p) => p.id);
+    const initialScores: Record<string, number> = {};
+    for (const pid of turnOrder) initialScores[pid] = 0;
 
     if (room.gameId === 'glowtrails') {
       const cfg = getGlowTrailsLevel(room.level);
-      const participants = room.players.map((p, idx) => ({
+      const participants = roomPlayers.map((p, idx) => ({
         id: p.id,
         name: p.name,
         avatarId: p.avatarId,
@@ -1104,54 +1116,59 @@ class NinjaBackendService {
         colorIdx: idx % 5,
       }));
       const glowTrailsMatch: GlowTrailsMatchState = {
-        matchId: `gt_${upper}_${Date.now()}`,
+        matchId: `gt_${upper}_${now}`,
         level: room.level,
         seed: cfg.seed,
         twist: cfg.twist,
         targetPercent: cfg.targetPercent,
         durationSec: cfg.durationSec,
-        startedAt: Date.now(),
+        startedAt: now,
         packets: {},
         participants,
+        scores: initialScores,
         winnerId: null,
         status: 'active',
       };
       const updatedGlowRoom: GameRoom = {
         ...room,
+        players: roomPlayers,
         status: 'playing',
         glowTrailsMatch,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
-      await this.updateRoom(updatedGlowRoom);
+      await this.updateRoom(updatedGlowRoom, true);
       return updatedGlowRoom;
     }
 
     if (room.gameId === 'monsoonlane') {
       const cfg = getMonsoonLaneLevel(room.level);
       const monsoonLaneMatch: MonsoonLaneMatchState = {
-        matchId: `ml_${upper}_${Date.now()}`,
+        matchId: `ml_${upper}_${now}`,
         level: room.level,
         seed: cfg.seed,
         twist: cfg.twist,
         timeLimitSec: cfg.timeLimitSec,
-        startedAt: Date.now(),
+        startedAt: now,
         packets: {},
+        scores: initialScores,
+        finishOrder: [],
         winnerId: null,
         status: 'active',
       };
       const updatedMonsoonRoom: GameRoom = {
         ...room,
+        players: roomPlayers,
         status: 'playing',
         monsoonLaneMatch,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
-      await this.updateRoom(updatedMonsoonRoom);
+      await this.updateRoom(updatedMonsoonRoom, true);
       return updatedMonsoonRoom;
     }
 
     if (room.gameId === 'marblerush') {
       const cfg = getMarbleRushLevel(room.level);
-      const participants = room.players.map((p, idx) => ({
+      const participants = roomPlayers.map((p, idx) => ({
         id: p.id,
         name: p.name,
         avatarId: p.avatarId,
@@ -1160,30 +1177,33 @@ class NinjaBackendService {
         colorIdx: idx % 4,
       }));
       const marbleRushMatch: MarbleRushMatchState = {
-        matchId: `mr_${upper}_${Date.now()}`,
+        matchId: `mr_${upper}_${now}`,
         level: room.level,
         seed: cfg.seed,
         twist: cfg.twist,
         laps: cfg.laps,
-        startedAt: Date.now(),
+        startedAt: now,
         packets: {},
         participants,
+        scores: initialScores,
+        finishOrder: [],
         winnerId: null,
         status: 'active',
       };
       const updatedMarbleRoom: GameRoom = {
         ...room,
+        players: roomPlayers,
         status: 'playing',
         marbleRushMatch,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
-      await this.updateRoom(updatedMarbleRoom);
+      await this.updateRoom(updatedMarbleRoom, true);
       return updatedMarbleRoom;
     }
 
     if (room.gameId === 'stackstorm') {
       const cfg = getStackStormLevel(room.level);
-      const stackParticipants = room.players.map((p) => ({
+      const stackParticipants = roomPlayers.map((p) => ({
         id: p.id,
         name: p.name,
         avatarId: p.avatarId,
@@ -1193,34 +1213,41 @@ class NinjaBackendService {
         dropsCount: 0,
       }));
       const stackStormMatch: StackStormMatchState = {
-        matchId: `ss_${upper}_${Date.now()}`,
+        matchId: `ss_${upper}_${now}`,
         mode: room.gameMode ?? 'coop',
         level: room.level,
         seed: cfg.seed,
+        startedAt: now,
         targetHeightM: cfg.targetHeightM,
         twist: cfg.twist,
         currentPieceIndex: 0,
         turnIndex: 0,
-        turnStartedAt: Date.now(),
+        currentTurnIndex: 0,
+        currentTurnUid: turnOrder[0] ?? '',
+        turnOrder,
+        turnStartedAt: now,
+        turnDeadline: now + 15_000,
         drops: [],
         participants: stackParticipants,
+        scores: initialScores,
         status: 'active',
         winnerId: null,
         bestHeightM: 0,
       };
       const updatedStackRoom: GameRoom = {
         ...room,
+        players: roomPlayers,
         status: 'playing',
         stackStormMatch,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
-      await this.updateRoom(updatedStackRoom);
+      await this.updateRoom(updatedStackRoom, true);
       return updatedStackRoom;
     }
 
     const cfg = generateProceduralLevel('bingo25', room.level);
-    const participants = room.players.map((p, idx) => {
-      const board = generateBingoBoard(hashSeed('bingo25', room.level, idx + 11) + (Date.now() % 1000));
+    const participants = roomPlayers.map((p, idx) => {
+      const board = generateBingoBoard(hashSeed('bingo25', room.level, idx + 11) + (now % 1000));
       return {
         id: p.id,
         name: p.name,
@@ -1232,34 +1259,49 @@ class NinjaBackendService {
         completedLineIndices: [],
       };
     });
+    const playerScoreMap: Record<string, { score?: number; linesCount?: number; ready?: boolean }> =
+      {};
+    for (const pid of turnOrder) {
+      playerScoreMap[pid] = { score: 0, linesCount: 0, ready: true };
+    }
+    const turnSec = Math.max(4, cfg.turnSeconds || 5);
 
     const matchState: BingoMatchState = {
-      matchId: `m_${upper}_${Date.now()}`,
+      matchId: `m_${upper}_${now}`,
       level: room.level,
+      seed: cfg.seed,
+      startedAt: now,
       twist: cfg.twist,
-      turnSeconds: cfg.turnSeconds,
+      turnSeconds: turnSec,
       targetLinesNeeded: cfg.targetLinesNeeded,
       frozenUnlocked: false,
       calledNumbers: [],
       turnIndex: 0,
-      turnStartedAt: Date.now(),
+      currentTurnIndex: 0,
+      currentTurnUid: turnOrder[0] ?? '',
+      turnOrder,
+      turnStartedAt: now,
+      turnDeadline: now + turnSec * 1000,
       doubleCallRemaining: cfg.twist === 'Double Call' ? 2 : 1,
-      bonusGemNumbers: cfg.bonusGemNumbers,
+      bonusGemNumbers: asArray(cfg.bonusGemNumbers),
       lockedCenterNumber:
         (cfg.twist === 'Locked Center' || cfg.twist === 'Frozen Center') && participants[0]
-          ? participants[0].board[12]
+          ? participants[0].board[12] ?? null
           : null,
       participants,
+      players: playerScoreMap,
+      winners: [],
       winnerId: null,
     };
 
     const updated: GameRoom = {
       ...room,
+      players: roomPlayers,
       status: 'playing',
       matchState,
-      updatedAt: Date.now(),
+      updatedAt: now,
     };
-    await this.updateRoom(updated);
+    await this.updateRoom(updated, true);
     return updated;
   }
 

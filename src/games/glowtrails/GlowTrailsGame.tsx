@@ -6,15 +6,24 @@ import { SOLO_CHALLENGERS, getGlowTrailsLevel } from '../../engine/levelEngine';
 import { GlowTrailsEngine, SPIRIT_PALETTES } from './glowEngine';
 import { GlowTrailsRenderer } from './glowRenderer';
 import { AvatarId, GameRoom } from '../../types/game';
+import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
+import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
 import { LevelTwistBanner } from '../../components/LevelTwistBanner';
 import { hasSeenTutorial } from '../../data/gameInstructions';
-import { BackRoundButton } from '../../components/HudChrome';
+import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
 import { NinjaPlayLogo } from '../../assets/svg/Icons';
+import {
+  FloatingTouchRing,
+  TouchControlHint,
+  useAutoFadeControlHint,
+  useControlModePreference,
+  useGameTouchControls,
+} from '../../hooks/useGameTouchControls';
 
 interface HudSnapshot {
   remainingSec: number;
@@ -87,6 +96,9 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   onProgressTick,
   onSelectNextLevel,
 }) => {
+  const { progress: ctxProgress, updateProgress } = useGameContext();
+  const activeProgress = ctxProgress ?? progress;
+  const [controlMode] = useControlModePreference();
   const levelCfg = useMemo(() => getGlowTrailsLevel(level), [level]);
   const { burst, burstCenter } = useParticleBurst();
 
@@ -95,9 +107,20 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<GlowOutcome | null>(null);
-  const [showHowToPlay, setShowHowToPlay] = useState<boolean>(() => !hasSeenTutorial('glowtrails'));
+  const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
+    hasSeenTutorial('glowtrails') ? null : 'guide'
+  );
+  const showHowToPlay = modalMode !== null;
   const pausedRef = useRef<boolean>(showHowToPlay);
   pausedRef.current = showHowToPlay;
+  const { visible: hintVisible, dismissHint } = useAutoFadeControlHint(
+    `${levelCfg.level}_${runSeed}_${controlMode}`,
+    controlMode === 'touch'
+  );
+  const handleToggleSound = useCallback(() => {
+    const muted = sfx.toggleMute();
+    updateProgress?.((prev) => ({ ...prev, soundMuted: muted }));
+  }, [updateProgress]);
   const runSeedRef = useRef(runSeed);
   runSeedRef.current = runSeed;
   const [joyVec, setJoyVec] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -153,10 +176,11 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       ];
     }
     if (!liveRoom) return undefined;
-    if (liveRoom.glowTrailsMatch?.participants?.length) {
-      return liveRoom.glowTrailsMatch.participants;
+    const matchParticipants = asArray(liveRoom.glowTrailsMatch?.participants);
+    if (matchParticipants.length > 0) {
+      return matchParticipants;
     }
-    const base = liveRoom.players.map((p, idx) => ({
+    const base = asArray(liveRoom.players).map((p, idx) => ({
       id: p.id,
       name: p.name,
       avatarId: p.avatarId,
@@ -194,8 +218,9 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       if (!updated) return;
       setLiveRoom(updated);
       const match = updated.glowTrailsMatch;
-      if (match?.packets && engineRef.current) {
-        engineRef.current.applyRemotePackets(match.packets);
+      const safePackets = asRecord(match?.packets);
+      if (Object.keys(safePackets).length > 0 && engineRef.current) {
+        engineRef.current.applyRemotePackets(safePackets);
       }
     });
     return unsub;
@@ -225,12 +250,13 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       const isTeam2v2 = liveRoomRef.current?.roomFormat === 'team_2v2';
       let effectiveWon = eng.victory;
       if (isTeam2v2 && liveRoomRef.current) {
-        const myTeam = liveRoomRef.current.players.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
+        const roomPlayers = asArray(liveRoomRef.current.players);
+        const myTeam = roomPlayers.find((rp) => rp.id === progress.playerId)?.team ?? 'gold';
         const goldTotal = eng.spirits
-          .filter((s) => (liveRoomRef.current?.players.find((rp) => rp.id === s.id)?.team ?? 'gold') === 'gold')
+          .filter((s) => (roomPlayers.find((rp) => rp.id === s.id)?.team ?? 'gold') === 'gold')
           .reduce((acc, s) => acc + s.territoryPct, 0);
         const emeraldTotal = eng.spirits
-          .filter((s) => liveRoomRef.current?.players.find((rp) => rp.id === s.id)?.team === 'emerald')
+          .filter((s) => roomPlayers.find((rp) => rp.id === s.id)?.team === 'emerald')
           .reduce((acc, s) => acc + s.territoryPct, 0);
         effectiveWon = myTeam === 'gold' ? goldTotal >= emeraldTotal : emeraldTotal >= goldTotal;
       }
@@ -488,9 +514,11 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         e.code === 'KeyD'
       ) {
         e.preventDefault();
+        dismissHint();
         pressedKeysRef.current.add(e.code);
       } else if (e.code === 'Space') {
         e.preventDefault();
+        dismissHint();
         engineRef.current?.triggerHumanDash();
       }
     };
@@ -503,7 +531,37 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, []);
+  }, [dismissHint]);
+
+  const triggerDashAt = useCallback(
+    (clientX: number, clientY: number) => {
+      if (pausedRef.current || outcomeLockedRef.current) return;
+      if (engineRef.current?.triggerHumanDash()) {
+        burst(clientX, clientY, 'gold', 12);
+      } else {
+        sfx.softTap();
+      }
+    },
+    [burst]
+  );
+
+  const { ring, handlers: touchHandlers } = useGameTouchControls<HTMLDivElement>({
+    disabled: controlMode !== 'touch' || showHowToPlay || Boolean(outcome),
+    maxRadius: 16,
+    recenterDistance: 44,
+    onAnyInput: dismissHint,
+    onPrimaryMove: ({ dx, dy }) => {
+      if (Math.hypot(dx, dy) > 4) {
+        engineRef.current?.setHumanDirection(Math.atan2(dy, dx));
+      }
+    },
+    onSecondaryDown: ({ clientX, clientY }) => {
+      triggerDashAt(clientX, clientY);
+    },
+    onDoubleTap: ({ clientX, clientY }) => {
+      triggerDashAt(clientX, clientY);
+    },
+  });
 
   // Analog Joystick & Left-Half Arena Drag Handlers
   const updateJoystickFromPointer = (clientX: number, clientY: number) => {
@@ -600,19 +658,31 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[40] max-w-[430px] w-full mx-auto h-[100dvh] overflow-hidden select-none bg-[#090E17]">
+    <div
+      {...(controlMode === 'touch' ? touchHandlers : {})}
+      className="fixed inset-0 z-[40] max-w-[430px] w-full mx-auto h-[100dvh] overflow-hidden select-none touch-none bg-[#090E17]"
+      style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
+    >
       {/* Full-Bleed High-DPI Glow Trails Courtyard Canvas */}
       <canvas
         ref={canvasRef}
-        onPointerDown={handleCanvasPointerDown}
-        onPointerMove={handlePointerMoveShared}
-        onPointerUp={handlePointerUpShared}
-        onPointerCancel={handlePointerUpShared}
+        {...(controlMode === 'classic'
+          ? {
+              onPointerDown: handleCanvasPointerDown,
+              onPointerMove: handlePointerMoveShared,
+              onPointerUp: handlePointerUpShared,
+              onPointerCancel: handlePointerUpShared,
+            }
+          : {})}
         className="w-full h-full block touch-none"
       />
+      {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
 
       {/* Top Floating Dark-Frosted Gold-Rimmed HUD Bar (Zero Black Bars) */}
-      <header className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))]">
+      <header
+        data-hud-control="true"
+        className="pointer-events-none absolute top-0 inset-x-0 z-20 px-2.5 pt-[max(10px,env(safe-area-inset-top))]"
+      >
         <div className="pointer-events-auto hud-panel rounded-2xl px-2 py-1.5 flex items-center justify-between gap-1.5 border border-amber-300/35 bg-slate-950/70 backdrop-blur-md shadow-[0_8px_24px_rgba(0,0,0,0.65)]">
           {/* Left: Back Arrow + Logo + Compact Lv. X Pill */}
           <div className="flex items-center gap-1.5 shrink-0">
@@ -666,10 +736,15 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
             </div>
           </div>
 
-          {/* Right: Help Guide Button + Gold-Rimmed Countdown Timer Pill */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Right: Pause + Help Guide + Countdown Timer */}
+          <div className="flex items-center gap-1 shrink-0">
+            <PauseHudButton
+              onClick={() => setModalMode('pause')}
+              sizeClass="w-7 h-7"
+              ariaLabel="Pause Glow Trails"
+            />
             <HelpGuideButton
-              onClick={() => setShowHowToPlay(true)}
+              onClick={() => setModalMode('guide')}
               sizeClass="w-7 h-7 text-xs"
               ariaLabel="Glow Trails How to Play"
             />
@@ -691,8 +766,8 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           </div>
         </div>
 
-        {/* Subtle Target Capture Goal Indicator directly beneath bar */}
-        <div className="mt-1 flex justify-center">
+        {/* Subtle Target Capture Goal + Sound + Compact Dash Readiness beneath bar */}
+        <div className="mt-1 flex items-center justify-center gap-1.5">
           <div className="px-2.5 py-0.5 rounded-full bg-slate-950/65 backdrop-blur-sm border border-amber-300/25 flex items-center gap-1.5">
             <div className="w-16 h-1.5 rounded-full bg-slate-900 overflow-hidden">
               <div
@@ -707,6 +782,28 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
               Goal {Math.round(hud.humanPct)}/{levelCfg.targetPercent}%
             </span>
           </div>
+          {controlMode === 'touch' && (
+            <div className="px-2.5 py-0.5 rounded-full bg-slate-950/75 border border-amber-300/30 flex items-center gap-1.5">
+              <span
+                className={`text-[9.5px] font-black tracking-wider uppercase tabular-nums ${
+                  hud.dashCooldown <= 0 ? 'text-emerald-300' : 'text-amber-200/75'
+                }`}
+              >
+                {hud.dashActive
+                  ? 'DASHING'
+                  : hud.dashCooldown <= 0
+                  ? 'DASH READY'
+                  : `DASH ${hud.dashCooldown.toFixed(1)}s`}
+              </span>
+            </div>
+          )}
+          <div className="pointer-events-auto">
+            <SoundHudButton
+              muted={Boolean(activeProgress.soundMuted)}
+              onToggle={handleToggleSound}
+              sizeClass="w-6 h-6"
+            />
+          </div>
         </div>
       </header>
 
@@ -717,78 +814,90 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         triggerKey={`${levelCfg.level}_${runSeed}`}
       />
 
-      {/* Bottom Floating Analog Joystick (Left) & Circular Gold DASH CTA (Right) */}
-      <div className="pointer-events-none absolute bottom-0 pb-[max(14px,env(safe-area-inset-bottom))] inset-x-3.5 z-20 flex items-end justify-between">
-        {/* Translucent Dark-Bronze 360 Analog Thumb Joystick */}
+      {/* Auto-fading full-screen gesture hint OR Classic Analog Joystick + DASH */}
+      {controlMode === 'touch' ? (
+        <TouchControlHint
+          text="DRAG ANYWHERE TO STEER • DOUBLE-TAP TO DASH"
+          visible={hintVisible && !showHowToPlay && !outcome}
+        />
+      ) : (
         <div
-          onPointerDown={handleJoystickDown}
-          onPointerMove={handlePointerMoveShared}
-          onPointerUp={handlePointerUpShared}
-          onPointerCancel={handlePointerUpShared}
-          role="application"
-          aria-label="360 analog steering joystick"
-          className="pointer-events-auto relative w-[86px] h-[86px] rounded-full bg-gradient-to-b from-[#4B3923]/88 via-[#251C12]/88 to-[#120D08]/92 backdrop-blur-sm border-2 border-[#D4A138]/85 shadow-[0_6px_20px_rgba(0,0,0,0.72),inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center touch-none cursor-grab active:cursor-grabbing"
+          data-hud-control="true"
+          className="pointer-events-none absolute bottom-0 pb-[max(14px,env(safe-area-inset-bottom))] inset-x-3.5 z-20 flex items-end justify-between"
         >
-          {/* Directional SVG Micro-Chevrons */}
-          <svg viewBox="0 0 8 5" className="absolute top-1.5 w-2 h-1.5 text-amber-200/75" fill="currentColor">
-            <polygon points="4,0 8,5 0,5" />
-          </svg>
-          <svg viewBox="0 0 8 5" className="absolute bottom-1.5 w-2 h-1.5 text-amber-200/75" fill="currentColor">
-            <polygon points="4,5 8,0 0,0" />
-          </svg>
-          <svg viewBox="0 0 5 8" className="absolute left-1.5 w-1.5 h-2 text-amber-200/75" fill="currentColor">
-            <polygon points="0,4 5,0 5,8" />
-          </svg>
-          <svg viewBox="0 0 5 8" className="absolute right-1.5 w-1.5 h-2 text-amber-200/75" fill="currentColor">
-            <polygon points="5,4 0,0 0,8" />
-          </svg>
-
-          {/* Inner Bronze Ring */}
-          <div className="w-[46px] h-[46px] rounded-full border border-amber-200/35 bg-slate-950/60 flex items-center justify-center">
-            {/* Glowing Amber-Bronze Thumb Knob */}
-            <div
-              className="w-9 h-9 rounded-full bg-gradient-to-b from-[#FFE680] via-[#B47829] to-[#4A2E0D] border-2 border-[#FFF1A8]/85 shadow-[0_3px_10px_rgba(0,0,0,0.8)] transition-transform duration-75"
-              style={{
-                transform: `translate(${joyVec.x * 20}px, ${joyVec.y * 20}px)`,
-              }}
-            />
-          </div>
-        </div>
-
-        {/* Glossy Golden Circular DASH Button with Cooldown Ring */}
-        <button
-          type="button"
-          onClick={handleDashClick}
-          className={`pointer-events-auto relative w-[86px] h-[86px] rounded-full flex flex-col items-center justify-center transition-all active:scale-95 ${
-            hud.dashCooldown <= 0
-              ? 'bg-gradient-to-b from-[#FFE169] via-[#F59E0B] to-[#B45309] border-2 border-[#FEF9C3] text-[#2A1503] shadow-[0_5px_0_#78350F,0_0_26px_rgba(245,158,11,0.78)]'
-              : 'bg-gradient-to-b from-[#4B3923]/90 to-[#1E160E]/92 border-2 border-amber-300/35 text-amber-200/65 shadow-[0_4px_0_#0D0906]'
-          }`}
-        >
-          {/* Radial Glowing Cooldown Ring SVG */}
-          {hud.dashCooldown > 0 && (
-            <svg viewBox="0 0 88 88" className="absolute -inset-[3px] w-[90px] h-[90px] -rotate-90 pointer-events-none">
-              <circle
-                cx="44"
-                cy="44"
-                r="40"
-                fill="none"
-                stroke="#FACC15"
-                strokeWidth="3.5"
-                strokeDasharray={2 * Math.PI * 40}
-                strokeDashoffset={2 * Math.PI * 40 * (1 - dashCooldownPct)}
-                strokeLinecap="round"
-              />
+          {/* Translucent Dark-Bronze 360 Analog Thumb Joystick */}
+          <div
+            data-hud-control="true"
+            onPointerDown={handleJoystickDown}
+            onPointerMove={handlePointerMoveShared}
+            onPointerUp={handlePointerUpShared}
+            onPointerCancel={handlePointerUpShared}
+            role="application"
+            aria-label="360 analog steering joystick"
+            className="pointer-events-auto relative w-[86px] h-[86px] rounded-full bg-gradient-to-b from-[#4B3923]/88 via-[#251C12]/88 to-[#120D08]/92 backdrop-blur-sm border-2 border-[#D4A138]/85 shadow-[0_6px_20px_rgba(0,0,0,0.72),inset_0_2px_6px_rgba(0,0,0,0.8)] flex items-center justify-center touch-none cursor-grab active:cursor-grabbing"
+          >
+            {/* Directional SVG Micro-Chevrons */}
+            <svg viewBox="0 0 8 5" className="absolute top-1.5 w-2 h-1.5 text-amber-200/75" fill="currentColor">
+              <polygon points="4,0 8,5 0,5" />
             </svg>
-          )}
-          <DoubleChevronSvg
-            className={`w-6 h-6 -mb-0.5 ${hud.dashActive ? 'animate-pulse text-amber-950' : ''}`}
-          />
-          <span className="font-display text-lg font-black uppercase tracking-wider leading-none">
-            {hud.dashCooldown > 0 ? `${hud.dashCooldown.toFixed(1)}s` : 'DASH'}
-          </span>
-        </button>
-      </div>
+            <svg viewBox="0 0 8 5" className="absolute bottom-1.5 w-2 h-1.5 text-amber-200/75" fill="currentColor">
+              <polygon points="4,5 8,0 0,0" />
+            </svg>
+            <svg viewBox="0 0 5 8" className="absolute left-1.5 w-1.5 h-2 text-amber-200/75" fill="currentColor">
+              <polygon points="0,4 5,0 5,8" />
+            </svg>
+            <svg viewBox="0 0 5 8" className="absolute right-1.5 w-1.5 h-2 text-amber-200/75" fill="currentColor">
+              <polygon points="5,4 0,0 0,8" />
+            </svg>
+
+            {/* Inner Bronze Ring */}
+            <div className="w-[46px] h-[46px] rounded-full border border-amber-200/35 bg-slate-950/60 flex items-center justify-center">
+              {/* Glowing Amber-Bronze Thumb Knob */}
+              <div
+                className="w-9 h-9 rounded-full bg-gradient-to-b from-[#FFE680] via-[#B47829] to-[#4A2E0D] border-2 border-[#FFF1A8]/85 shadow-[0_3px_10px_rgba(0,0,0,0.8)] transition-transform duration-75"
+                style={{
+                  transform: `translate(${joyVec.x * 20}px, ${joyVec.y * 20}px)`,
+                }}
+              />
+            </div>
+          </div>
+
+          {/* Glossy Golden Circular DASH Button with Cooldown Ring */}
+          <button
+            type="button"
+            data-hud-control="true"
+            onClick={handleDashClick}
+            className={`pointer-events-auto relative w-[86px] h-[86px] rounded-full flex flex-col items-center justify-center transition-all active:scale-95 ${
+              hud.dashCooldown <= 0
+                ? 'bg-gradient-to-b from-[#FFE169] via-[#F59E0B] to-[#B45309] border-2 border-[#FEF9C3] text-[#2A1503] shadow-[0_5px_0_#78350F,0_8px_20px_rgba(0,0,0,0.65)]'
+                : 'bg-gradient-to-b from-[#4B3923]/90 to-[#1E160E]/92 border-2 border-amber-300/35 text-amber-200/65 shadow-[0_4px_0_#0D0906]'
+            }`}
+          >
+            {/* Radial Cooldown Ring SVG */}
+            {hud.dashCooldown > 0 && (
+              <svg viewBox="0 0 88 88" className="absolute -inset-[3px] w-[90px] h-[90px] -rotate-90 pointer-events-none">
+                <circle
+                  cx="44"
+                  cy="44"
+                  r="40"
+                  fill="none"
+                  stroke="#FACC15"
+                  strokeWidth="3.5"
+                  strokeDasharray={2 * Math.PI * 40}
+                  strokeDashoffset={2 * Math.PI * 40 * (1 - dashCooldownPct)}
+                  strokeLinecap="round"
+                />
+              </svg>
+            )}
+            <DoubleChevronSvg
+              className={`w-6 h-6 -mb-0.5 ${hud.dashActive ? 'animate-pulse text-amber-950' : ''}`}
+            />
+            <span className="font-display text-lg font-black uppercase tracking-wider leading-none">
+              {hud.dashCooldown > 0 ? `${hud.dashCooldown.toFixed(1)}s` : 'DASH'}
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* FRAMELESS SPATIAL VICTORY / DEFEAT OVERLAY */}
       {outcome && (
@@ -885,7 +994,14 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       )}
 
       {showHowToPlay && (
-        <HowToPlayModal gameId="glowtrails" onClose={() => setShowHowToPlay(false)} />
+        <HowToPlayModal
+          gameId="glowtrails"
+          titleOverride={modalMode === 'pause' ? 'PAUSED' : undefined}
+          soundMuted={Boolean(activeProgress.soundMuted)}
+          onToggleSound={handleToggleSound}
+          onExitMatch={onExit}
+          onClose={() => setModalMode(null)}
+        />
       )}
     </div>
   );

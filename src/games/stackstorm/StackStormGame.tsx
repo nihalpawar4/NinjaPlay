@@ -11,16 +11,25 @@ import {
   StackStormMode,
   StackStormPieceId,
 } from '../../types/game';
+import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
+import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
 import { LevelTwistBanner } from '../../components/LevelTwistBanner';
 import { hasSeenTutorial } from '../../data/gameInstructions';
-import { BackRoundButton } from '../../components/HudChrome';
+import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
 import { CrossedSwordsIcon, NinjaPlayLogo } from '../../assets/svg/Icons';
 import { AvatarSvg } from '../../assets/svg/AnimalAvatars';
+import {
+  FloatingTouchRing,
+  TouchControlHint,
+  useAutoFadeControlHint,
+  useControlModePreference,
+  useGameTouchControls,
+} from '../../hooks/useGameTouchControls';
 
 const RotateArrowSvg: React.FC<{ className?: string }> = ({ className = 'w-6 h-6' }) => (
   <svg viewBox="0 0 32 32" className={className} fill="none">
@@ -132,11 +141,21 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   onProgressTick,
   onSelectNextLevel,
 }) => {
+  const { progress: ctxProgress, updateProgress } = useGameContext();
+  const activeProgress = ctxProgress ?? progress;
+  const [controlMode] = useControlModePreference();
   const levelCfg = useMemo(() => getStackStormLevel(level), [level]);
   const { burst, burstCenter } = useParticleBurst();
-  const [showHowToPlay, setShowHowToPlay] = useState<boolean>(() => !hasSeenTutorial('stackstorm'));
+  const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
+    hasSeenTutorial('stackstorm') ? null : 'guide'
+  );
+  const showHowToPlay = modalMode !== null;
   const pausedRef = useRef<boolean>(showHowToPlay);
   pausedRef.current = showHowToPlay;
+  const handleToggleSound = useCallback(() => {
+    const muted = sfx.toggleMute();
+    updateProgress?.((prev) => ({ ...prev, soundMuted: muted }));
+  }, [updateProgress]);
 
   // Room sync state (when playing via Friends Room)
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
@@ -161,23 +180,26 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   // Match roster
   const turnPlayers: TurnPlayer[] = useMemo(() => {
     if (isRoomMatch && liveRoom) {
-      const roomParticipants = liveRoom.stackStormMatch?.participants;
-      if (roomParticipants && roomParticipants.length > 0) {
+      const roomParticipants = asArray(liveRoom.stackStormMatch?.participants);
+      if (roomParticipants.length > 0) {
         return roomParticipants.map((p) => ({
           id: p.id,
           name: p.name,
           avatarId: p.avatarId,
-          isHuman: p.isHuman,
-          isBot: p.isBot,
+          isHuman: Boolean(p.isHuman),
+          isBot: Boolean(p.isBot),
         }));
       }
-      return liveRoom.players.map((p) => ({
-        id: p.id,
-        name: p.name,
-        avatarId: p.avatarId,
-        isHuman: !p.isBot,
-        isBot: Boolean(p.isBot),
-      }));
+      const fallbackPlayers = asArray(liveRoom.players);
+      if (fallbackPlayers.length > 0) {
+        return fallbackPlayers.map((p) => ({
+          id: p.id,
+          name: p.name,
+          avatarId: p.avatarId,
+          isHuman: !p.isBot,
+          isBot: Boolean(p.isBot),
+        }));
+      }
     }
 
     if (mode === 'solo') {
@@ -248,6 +270,15 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     !isSettlingDrop &&
     pieceIndex < levelCfg.pieceSequence.length &&
     activePlayer?.id === progress.playerId;
+
+  const isMyTurnRef = useRef(false);
+  isMyTurnRef.current = Boolean(isMyTurn);
+  const isRoomMatchRef = useRef(isRoomMatch);
+  isRoomMatchRef.current = isRoomMatch;
+  const { visible: hintVisible, dismissHint } = useAutoFadeControlHint(
+    `${levelCfg.level}_${runSeed}_${controlMode}`,
+    controlMode === 'touch'
+  );
 
   const currentPieceId: StackStormPieceId =
     levelCfg.pieceSequence[Math.min(pieceIndex, levelCfg.pieceSequence.length - 1)] ?? 'oakBeam';
@@ -538,6 +569,13 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         appliedRoomDropIdsRef.current.add(dropRec.id);
         const currentMatch = liveRoom.stackStormMatch;
         if (currentMatch) {
+          const prevDrops = asArray(currentMatch.drops);
+          const nextOrder = asArray(currentMatch.turnOrder);
+          const nextTurnUid =
+            nextOrder.length > 0
+              ? nextOrder[nextTurnIdx % nextOrder.length] ?? ''
+              : turnPlayers[nextTurnIdx % Math.max(1, turnPlayers.length)]?.id ?? '';
+          const peakH = Math.max(currentMatch.bestHeightM || 0, sim.getTelemetry().peakHeightM);
           backend
             .updateRoom({
               ...liveRoom,
@@ -545,9 +583,15 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                 ...currentMatch,
                 currentPieceIndex: nextPieceIdx,
                 turnIndex: nextTurnIdx,
+                currentTurnIndex: nextTurnIdx,
+                currentTurnUid: nextTurnUid,
                 turnStartedAt: Date.now(),
-                drops: [...currentMatch.drops, dropRec],
-                bestHeightM: Math.max(currentMatch.bestHeightM, sim.getTelemetry().peakHeightM),
+                drops: [...prevDrops, dropRec],
+                scores: {
+                  ...asRecord(currentMatch.scores),
+                  [dropperId]: Number(peakH.toFixed(2)),
+                },
+                bestHeightM: peakH,
               },
               updatedAt: Date.now(),
             })
@@ -668,7 +712,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       const match = updated.stackStormMatch;
       if (!match) return;
 
-      for (const dropRec of match.drops) {
+      for (const dropRec of asArray(match.drops)) {
         if (appliedRoomDropIdsRef.current.has(dropRec.id)) continue;
         appliedRoomDropIdsRef.current.add(dropRec.id);
         if (dropRec.playerId !== progress.playerId && simRef.current && !outcomeLockedRef.current) {
@@ -752,15 +796,19 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       if (!isMyTurn) return;
       if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
         e.preventDefault();
+        dismissHint();
         handleNudge(-0.08);
       } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
         e.preventDefault();
+        dismissHint();
         handleNudge(0.08);
       } else if (e.key === 'ArrowUp' || e.key === 'r' || e.key === 'R') {
         e.preventDefault();
+        dismissHint();
         handleRotatePiece();
       } else if (e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
+        dismissHint();
         executePieceDrop(currentPieceId, aimXNorm, aimAngleDeg, progress.playerId, isRoomMatch);
       }
     };
@@ -770,6 +818,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     aimAngleDeg,
     aimXNorm,
     currentPieceId,
+    dismissHint,
     executePieceDrop,
     handleNudge,
     handleRotatePiece,
@@ -777,6 +826,41 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     isRoomMatch,
     progress.playerId,
   ]);
+
+  const syncAimToClientX = useCallback((clientX: number, fallbackRect: DOMRect) => {
+    const sim = simRef.current;
+    if (!sim) return;
+    const rect = canvasRef.current?.getBoundingClientRect() ?? fallbackRect;
+    const nextX = sim.screenToXNorm(clientX, rect);
+    aimXRef.current = nextX;
+    setAimXNorm(nextX);
+  }, []);
+
+  const { ring, handlers: touchHandlers } = useGameTouchControls<HTMLDivElement>({
+    disabled: controlMode !== 'touch' || showHowToPlay || Boolean(outcome),
+    maxRadius: 16,
+    recenterDistance: 28,
+    onAnyInput: dismissHint,
+    onPrimaryStart: ({ clientX, rect }) => {
+      if (!isMyTurnRef.current) return;
+      syncAimToClientX(clientX, rect);
+    },
+    onPrimaryMove: ({ clientX, rect }) => {
+      if (!isMyTurnRef.current) return;
+      syncAimToClientX(clientX, rect);
+    },
+    onPrimaryEnd: ({ cancelled }) => {
+      if (cancelled || controlMode !== 'touch') return;
+      if (!isMyTurnRef.current || pausedRef.current) return;
+      executePieceDrop(
+        currentPieceIdRef.current,
+        aimXRef.current,
+        aimAngleRef.current,
+        progress.playerId,
+        isRoomMatchRef.current
+      );
+    },
+  });
 
   const handleRetry = () => {
     sfx.playClick();
@@ -800,12 +884,18 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
 
   return (
     <div
-      className={`relative flex flex-col w-full h-full overflow-hidden select-none transition-transform duration-300 ${
+      {...(controlMode === 'touch' ? touchHandlers : {})}
+      className={`relative flex flex-col w-full h-full overflow-hidden select-none touch-none transition-transform duration-300 ${
         screenShake ? 'scale-[0.988]' : ''
       }`}
+      style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
       {/* Top Beveled Header HUD matching reference screenshot */}
-      <header className="relative z-20 flex items-center justify-between gap-2 px-3 pt-2.5 pb-1.5">
+      <header
+        data-hud-control="true"
+        className="relative z-20 flex items-center justify-between gap-2 px-3 pt-2.5 pb-1.5"
+      >
         <div className="flex items-center gap-2 min-w-0">
           <BackRoundButton
             onClick={() => {
@@ -856,7 +946,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       </header>
 
       {/* Level Badge + Solo/Versus Mode Switcher + Piece Queue Pill */}
-      <div className="relative z-20 flex items-center justify-between px-3 pt-1">
+      <div data-hud-control="true" className="relative z-20 flex items-center justify-between px-3 pt-1">
         {/* Mode Switcher when not locked in Friend Room OR Rival Benchmark Pill */}
         {rivalMode && !isRoomMatch ? (
           <div className="hud-panel px-2.5 py-1 rounded-full border border-[#DAB36C]/55 flex items-center gap-1.5">
@@ -904,9 +994,9 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           </div>
         )}
 
-        {/* Centered Level Pill + Help Guide Trigger */}
-        <div className="flex items-center gap-1.5">
-          <div className="hud-panel px-3 py-1 rounded-full border border-amber-300/35 shadow-md">
+        {/* Centered Level Pill + Pause + Help + Sound */}
+        <div className="flex items-center gap-1">
+          <div className="hud-panel px-2.5 py-1 rounded-full border border-amber-300/35 shadow-md">
             <span className="font-display text-xs sm:text-sm font-black tracking-wide text-amber-100">
               {trialContext
                 ? trialContext.mode === 'gauntlet'
@@ -915,8 +1005,18 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                 : `Lv. ${levelCfg.level}`}
             </span>
           </div>
+          <SoundHudButton
+            muted={Boolean(activeProgress.soundMuted)}
+            onToggle={handleToggleSound}
+            sizeClass="w-7 h-7"
+          />
+          <PauseHudButton
+            onClick={() => setModalMode('pause')}
+            sizeClass="w-7 h-7"
+            ariaLabel="Pause Stack Storm"
+          />
           <HelpGuideButton
-            onClick={() => setShowHowToPlay(true)}
+            onClick={() => setModalMode('guide')}
             sizeClass="w-7 h-7 text-xs"
             ariaLabel="Stack Storm How to Play"
           />
@@ -964,10 +1064,14 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         {/* Interactive Physics Canvas */}
         <canvas
           ref={canvasRef}
-          onPointerDown={handleCanvasPointerDown}
-          onPointerMove={handleCanvasPointerMove}
-          onPointerUp={handleCanvasPointerUp}
-          onPointerCancel={handleCanvasPointerUp}
+          {...(controlMode === 'classic'
+            ? {
+                onPointerDown: handleCanvasPointerDown,
+                onPointerMove: handleCanvasPointerMove,
+                onPointerUp: handleCanvasPointerUp,
+                onPointerCancel: handleCanvasPointerUp,
+              }
+            : {})}
           className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
         />
 
@@ -1038,29 +1142,39 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           </div>
         </div>
 
-        {/* Subtle Left / Right Precision Micro-Nudge Buttons for Thumb Play */}
-        {isMyTurn && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 z-20">
-            <button
-              type="button"
-              onClick={() => handleNudge(-0.07)}
-              aria-label="Nudge piece left"
-              className="w-8 h-8 rounded-full bg-slate-950/75 border border-amber-300/35 text-amber-200 flex items-center justify-center active:scale-90 transition"
-            >
-              <ChevronArrowSvg dir="left" className="w-4 h-4" />
-            </button>
-            <span className="hud-panel px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider text-amber-100/90">
-              {STACK_PIECE_SPECS[currentPieceId]?.label} • Drag or Nudge
-            </span>
-            <button
-              type="button"
-              onClick={() => handleNudge(0.07)}
-              aria-label="Nudge piece right"
-              className="w-8 h-8 rounded-full bg-slate-950/75 border border-amber-300/35 text-amber-200 flex items-center justify-center active:scale-90 transition"
-            >
-              <ChevronArrowSvg dir="right" className="w-4 h-4" />
-            </button>
-          </div>
+        {/* Subtle Left / Right Precision Micro-Nudge Buttons (Classic Mode ONLY) OR Touch Hint */}
+        {controlMode === 'touch' ? (
+          <TouchControlHint
+            text="DRAG TO ALIGN • RELEASE OR TAP TO DROP"
+            visible={hintVisible && !showHowToPlay && !outcome}
+            className="bottom-3"
+          />
+        ) : (
+          isMyTurn && (
+            <div data-hud-control="true" className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 z-20">
+              <button
+                type="button"
+                data-hud-control="true"
+                onClick={() => handleNudge(-0.07)}
+                aria-label="Nudge piece left"
+                className="w-8 h-8 rounded-full bg-slate-950/75 border border-amber-300/35 text-amber-200 flex items-center justify-center active:scale-90 transition"
+              >
+                <ChevronArrowSvg dir="left" className="w-4 h-4" />
+              </button>
+              <span className="hud-panel px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider text-amber-100/90">
+                {STACK_PIECE_SPECS[currentPieceId]?.label} • Drag or Nudge
+              </span>
+              <button
+                type="button"
+                data-hud-control="true"
+                onClick={() => handleNudge(0.07)}
+                aria-label="Nudge piece right"
+                className="w-8 h-8 rounded-full bg-slate-950/75 border border-amber-300/35 text-amber-200 flex items-center justify-center active:scale-90 transition"
+              >
+                <ChevronArrowSvg dir="right" className="w-4 h-4" />
+              </button>
+            </div>
+          )
         )}
       </div>
 
@@ -1078,12 +1192,16 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         </svg>
       </div>
 
-      {/* Bottom Action Dock matching screenshot (`ROTATE`, `DROP PIECE`, `WIND km/h`) */}
-      <footer className="relative z-20 px-3 pb-4 pt-1.5 bg-gradient-to-t from-slate-950/95 via-slate-950/75 to-transparent">
+      {/* Bottom Action Dock: Slim ROTATE + WIND in Touch Mode, Full Dock in Classic Mode */}
+      <footer
+        data-hud-control="true"
+        className="relative z-20 px-3 pb-4 pt-1.5 bg-gradient-to-t from-slate-950/95 via-slate-950/75 to-transparent"
+      >
         <div className="max-w-md mx-auto flex items-center justify-between gap-2.5">
           {/* Circular Bronze ROTATE Button */}
           <button
             type="button"
+            data-hud-control="true"
             onClick={handleRotatePiece}
             disabled={!isMyTurn}
             className={`relative w-[68px] h-[68px] shrink-0 rounded-full flex flex-col items-center justify-center border-2 transition-all active:translate-y-[2px] ${
@@ -1098,31 +1216,51 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
             </span>
           </button>
 
-          {/* Center Golden Beveled DROP PIECE CTA */}
-          <button
-            type="button"
-            onClick={handleDropButton}
-            disabled={!isMyTurn}
-            className={`flex-1 h-[60px] rounded-2xl font-display text-xl sm:text-2xl font-black uppercase tracking-wider flex items-center justify-center transition-all ${
-              isMyTurn
-                ? 'btn-gold-glow text-[#2A1503]'
-                : 'bg-slate-800/90 border border-amber-300/20 text-amber-200/75 cursor-not-allowed'
-            }`}
-          >
-            {outcome
-              ? outcome.won
-                ? 'CLEARED!'
-                : 'TOPPLED'
-              : telemetry.stabilizingProgress > 0
-              ? 'STABILIZING...'
-              : isSettlingDrop
-              ? 'SETTLING...'
-              : activePlayer?.isBot
-              ? `${activePlayer.name.toUpperCase()} AIMING...`
-              : !isMyTurn
-              ? `${activePlayer?.name.toUpperCase()} TURN`
-              : 'DROP PIECE'}
-          </button>
+          {controlMode === 'classic' ? (
+            <button
+              type="button"
+              data-hud-control="true"
+              onClick={handleDropButton}
+              disabled={!isMyTurn}
+              className={`flex-1 h-[60px] rounded-2xl font-display text-xl sm:text-2xl font-black uppercase tracking-wider flex items-center justify-center transition-all ${
+                isMyTurn
+                  ? 'btn-gold-glow text-[#2A1503]'
+                  : 'bg-slate-800/90 border border-amber-300/20 text-amber-200/75 cursor-not-allowed'
+              }`}
+            >
+              {outcome
+                ? outcome.won
+                  ? 'CLEARED!'
+                  : 'TOPPLED'
+                : telemetry.stabilizingProgress > 0
+                ? 'STABILIZING...'
+                : isSettlingDrop
+                ? 'SETTLING...'
+                : activePlayer?.isBot
+                ? `${activePlayer.name.toUpperCase()} AIMING...`
+                : !isMyTurn
+                ? `${activePlayer?.name.toUpperCase()} TURN`
+                : 'DROP PIECE'}
+            </button>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-center pointer-events-none">
+              <span className="hud-panel px-3 py-1 rounded-full border border-amber-300/30 text-[11px] font-extrabold uppercase tracking-wider text-amber-100">
+                {outcome
+                  ? outcome.won
+                    ? 'CLEARED!'
+                    : 'TOPPLED'
+                  : telemetry.stabilizingProgress > 0
+                  ? 'STABILIZING...'
+                  : isSettlingDrop
+                  ? 'SETTLING...'
+                  : activePlayer?.isBot
+                  ? `${activePlayer.name.toUpperCase()} AIMING...`
+                  : !isMyTurn
+                  ? `${activePlayer?.name.toUpperCase()} TURN`
+                  : `${STACK_PIECE_SPECS[currentPieceId]?.label} • READY`}
+              </span>
+            </div>
+          )}
 
           {/* Right Circular WIND km/h Dial */}
           <div className="relative w-[68px] h-[68px] shrink-0 rounded-full bg-gradient-to-b from-[#4B3923] via-[#271E14] to-[#17110B] border-2 border-[#D4A138]/75 shadow-[0_4px_0_#0E0A06] flex flex-col items-center justify-center text-center px-1">
@@ -1245,7 +1383,14 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       )}
 
       {showHowToPlay && (
-        <HowToPlayModal gameId="stackstorm" onClose={() => setShowHowToPlay(false)} />
+        <HowToPlayModal
+          gameId="stackstorm"
+          titleOverride={modalMode === 'pause' ? 'PAUSED' : undefined}
+          soundMuted={Boolean(activeProgress.soundMuted)}
+          onToggleSound={handleToggleSound}
+          onExitMatch={onExit}
+          onClose={() => setModalMode(null)}
+        />
       )}
     </div>
   );

@@ -23,6 +23,7 @@ import { PlayPassCrestBadge } from './PlayPassModal';
 import { THEME_CATALOG } from '../theme/ThemeProvider';
 import { useGameContext } from '../context/GameContext';
 import { usePwaInstall } from '../hooks/usePwaInstall';
+import { useControlModePreference } from '../hooks/useGameTouchControls';
 import {
   canClaimDailyBox,
   canClaimStreakToday,
@@ -72,6 +73,7 @@ export const AppDrawer: React.FC<{
 }) => {
   const { setActiveTheme } = useGameContext();
   const { isStandalone, installLabel } = usePwaInstall();
+  const [controlMode, setControlMode] = useControlModePreference();
   const [entered, setEntered] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [spinCooldownMs, setSpinCooldownMs] = useState(() =>
@@ -394,6 +396,48 @@ export const AppDrawer: React.FC<{
             >
               {progress.soundMuted ? 'MUTED' : 'ON'}
             </button>
+          </div>
+
+          {/* Game Controls Mode Toggle */}
+          <div className="rounded-2xl bg-slate-900/80 border border-white/10 p-2.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">
+                Game Controls
+              </span>
+              <span className="text-[10px] font-bold text-slate-300">
+                {controlMode === 'touch' ? 'Full-Screen Touch (Default)' : 'Classic Arrow Buttons'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  setControlMode('touch');
+                }}
+                className={`rounded-xl px-2 py-1.5 border text-[10px] font-extrabold transition ${
+                  controlMode === 'touch'
+                    ? 'bg-[#DAB36C]/20 border-[#DAB36C] text-amber-100'
+                    : 'bg-slate-950/65 border-slate-700/80 text-slate-300 hover:border-amber-300/50'
+                }`}
+              >
+                Full-Screen Touch (Default)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  setControlMode('classic');
+                }}
+                className={`rounded-xl px-2 py-1.5 border text-[10px] font-extrabold transition ${
+                  controlMode === 'classic'
+                    ? 'bg-[#DAB36C]/20 border-[#DAB36C] text-amber-100'
+                    : 'bg-slate-950/65 border-slate-700/80 text-slate-300 hover:border-amber-300/50'
+                }`}
+              >
+                Classic Arrow Buttons
+              </button>
+            </div>
           </div>
 
           {/* Install App & Web Landing Quick Actions (hidden when running standalone PWA/APK) */}

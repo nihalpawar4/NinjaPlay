@@ -7,6 +7,7 @@ import {
   markTutorialSeen,
 } from '../data/gameInstructions';
 import { NinjaPlayLogo } from '../assets/svg/BrandAndIcons';
+import { useControlModePreference } from '../hooks/useGameTouchControls';
 import { sfx } from '../utils/sfx';
 
 export const HelpGuideButton: React.FC<{
@@ -16,6 +17,7 @@ export const HelpGuideButton: React.FC<{
 }> = ({ onClick, sizeClass = 'w-8 h-8 text-sm', ariaLabel = 'How to play' }) => (
   <button
     type="button"
+    data-hud-control="true"
     onClick={(e) => {
       e.stopPropagation();
       sfx.click();
@@ -236,8 +238,13 @@ const StepDiagramSvg: React.FC<{ diagram: TutorialDiagramId }> = ({ diagram }) =
 export const HowToPlayModal: React.FC<{
   gameId: GameId;
   onClose: () => void;
-}> = ({ gameId, onClose }) => {
+  titleOverride?: string;
+  soundMuted?: boolean;
+  onToggleSound?: () => void;
+  onExitMatch?: () => void;
+}> = ({ gameId, onClose, titleOverride, soundMuted, onToggleSound, onExitMatch }) => {
   const guide = GAME_INSTRUCTIONS[gameId] ?? GAME_INSTRUCTIONS.bingo25;
+  const [controlMode, setControlMode] = useControlModePreference();
 
   const handleClose = () => {
     markTutorialSeen(gameId);
@@ -265,7 +272,10 @@ export const HowToPlayModal: React.FC<{
       />
 
       {/* Center Dark-Frosted Gold-Rimmed Card */}
-      <div className="relative z-10 flex-1 min-h-0 flex items-center justify-center">
+      <div
+        data-hud-control="true"
+        className="relative z-10 flex-1 min-h-0 flex items-center justify-center"
+      >
         <div className="relative w-full rounded-3xl bg-[#101824]/95 backdrop-blur-xl border-[1.5px] border-[#C6933E]/75 shadow-[0_24px_64px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(253,224,71,0.3)] px-3.5 pt-8 pb-4 anim-spatial-title">
           {/* Overlapping Square Top NinjaPlay Logo Emblem */}
           <div className="absolute -top-6 left-1/2 -translate-x-1/2 w-12 h-12 rounded-2xl p-1 bg-[#141C2A] border border-[#D9A74A]/85 shadow-[0_8px_20px_rgba(0,0,0,0.75)] flex items-center justify-center">
@@ -285,7 +295,7 @@ export const HowToPlayModal: React.FC<{
           {/* Header Title & Game Pill */}
           <div className="text-center mb-3.5">
             <h2 className="font-display font-black text-[34px] leading-none tracking-wide text-embossed-gold uppercase">
-              HOW TO PLAY
+              {titleOverride ?? 'HOW TO PLAY'}
             </h2>
             <div className="mt-2 inline-flex items-center px-5 py-1 rounded-full bg-[#1C2535]/95 border border-[#C6933E]/65 shadow-inner">
               <span className="font-display font-black text-sm tracking-widest text-amber-100 uppercase">
@@ -318,6 +328,73 @@ export const HowToPlayModal: React.FC<{
               </div>
             ))}
           </div>
+
+          {/* Controls Scheme & Quick Match Utilities */}
+          {gameId !== 'bingo25' && (
+            <div className="mt-2.5 rounded-2xl bg-[#141C29]/95 border border-[#C6933E]/35 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold tracking-widest text-[#FDE68A] uppercase">
+                  Controls
+                </span>
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-950/90 p-0.5 border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      setControlMode('touch');
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition ${
+                      controlMode === 'touch'
+                        ? 'bg-[#DAB36C] text-[#1A1205]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Full-Screen Touch (Default)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      setControlMode('classic');
+                    }}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-extrabold transition ${
+                      controlMode === 'classic'
+                        ? 'bg-[#DAB36C] text-[#1A1205]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Classic Arrow Buttons
+                  </button>
+                </div>
+              </div>
+              {(onToggleSound || onExitMatch) && (
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                  {onToggleSound && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSound()}
+                      className="px-2.5 py-1 rounded-lg bg-slate-900 border border-white/15 text-[10px] font-extrabold text-amber-100 hover:border-amber-300/60"
+                    >
+                      Sound: {soundMuted ? 'MUTED' : 'ON'}
+                    </button>
+                  )}
+                  {onExitMatch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sfx.click();
+                        onClose();
+                        onExitMatch();
+                      }}
+                      className="ml-auto px-2.5 py-1 rounded-lg bg-rose-950/75 border border-rose-500/40 text-[10px] font-extrabold text-rose-200 hover:border-rose-400"
+                    >
+                      EXIT MATCH
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

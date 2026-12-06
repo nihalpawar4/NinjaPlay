@@ -252,6 +252,18 @@ export class MarbleRushPhysics {
     this.steerInput = clamp(val, -1, 1);
   }
 
+  public applyTouchSteerDelta(deltaNormD: number, velocityHintPx = 0): void {
+    if (this.phase !== 'RACING') return;
+    const h = this.getHumanMarble();
+    if (h.splashTimer > 0) return;
+    const frame = this.sampler.sampleAtS(h.s);
+    const limit = h.activeShortcutIdx >= 0 ? 1.04 : frame.unguarded ? 1.08 : 0.9;
+    h.d = clamp(h.d + deltaNormD, -limit, limit);
+    if (Math.abs(velocityHintPx) > 0.4) {
+      h.vd = clamp(velocityHintPx * 0.08, -2.2, 2.2);
+    }
+  }
+
   public triggerHumanBoost(): boolean {
     if (this.phase !== 'RACING') return false;
     const h = this.getHumanMarble();

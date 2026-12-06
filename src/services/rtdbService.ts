@@ -24,6 +24,13 @@ import {
 } from 'firebase/database';
 import { auth, googleProvider, rtdb } from '../firebase/firebaseConfig';
 import {
+  normalizeBingoMatchState,
+  normalizeGlowTrailsMatch,
+  normalizeMarbleRushMatch,
+  normalizeMonsoonLaneMatch,
+  normalizeStackStormMatch,
+} from '../utils/rtdbSafe';
+import {
   AuthGateStatus,
   AvatarId,
   GameId,
@@ -843,6 +850,12 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
   const roomFormat: RoomFormat =
     r.roomFormat === 'team_2v2' || modeRaw === 'team' ? 'team_2v2' : 'ffa';
 
+  const normalizedMatch = normalizeBingoMatchState(r.matchState);
+  const normalizedStack = normalizeStackStormMatch(r.stackStormMatch);
+  const normalizedGlow = normalizeGlowTrailsMatch(r.glowTrailsMatch);
+  const normalizedMonsoon = normalizeMonsoonLaneMatch(r.monsoonLaneMatch);
+  const normalizedMarble = normalizeMarbleRushMatch(r.marbleRushMatch);
+
   const normalized: GameRoom = {
     code,
     hostId,
@@ -854,11 +867,11 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
     level: Number(r.level ?? 1),
     status: (r.status as GameRoom['status']) ?? 'waiting',
     players: list,
-    ...(r.matchState ? { matchState: r.matchState as GameRoom['matchState'] } : {}),
-    ...(r.stackStormMatch ? { stackStormMatch: r.stackStormMatch as GameRoom['stackStormMatch'] } : {}),
-    ...(r.glowTrailsMatch ? { glowTrailsMatch: r.glowTrailsMatch as GameRoom['glowTrailsMatch'] } : {}),
-    ...(r.monsoonLaneMatch ? { monsoonLaneMatch: r.monsoonLaneMatch as GameRoom['monsoonLaneMatch'] } : {}),
-    ...(r.marbleRushMatch ? { marbleRushMatch: r.marbleRushMatch as GameRoom['marbleRushMatch'] } : {}),
+    ...(normalizedMatch ? { matchState: normalizedMatch } : {}),
+    ...(normalizedStack ? { stackStormMatch: normalizedStack } : {}),
+    ...(normalizedGlow ? { glowTrailsMatch: normalizedGlow } : {}),
+    ...(normalizedMonsoon ? { monsoonLaneMatch: normalizedMonsoon } : {}),
+    ...(normalizedMarble ? { marbleRushMatch: normalizedMarble } : {}),
     ...(typeof r.createdAt === 'number' ? { createdAt: r.createdAt } : {}),
     updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now(),
   };

@@ -42,6 +42,7 @@ export const GemsPill: React.FC<{
     <div className="relative inline-flex items-center">
       <button
         type="button"
+        data-hud-control="true"
         data-gem-target="wallet"
         onClick={() => {
           sfx.click();
@@ -81,6 +82,7 @@ export const OnlineCountPill: React.FC<{
 }> = ({ count, onClick }) => (
   <button
     type="button"
+    data-hud-control="true"
     onClick={() => {
       sfx.softTap();
       onClick?.();
@@ -98,6 +100,7 @@ export const OnlineCountPill: React.FC<{
 export const BackRoundButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
   <button
     type="button"
+    data-hud-control="true"
     onClick={() => {
       sfx.click();
       onClick();
@@ -106,6 +109,48 @@ export const BackRoundButton: React.FC<{ onClick: () => void }> = ({ onClick }) 
     className="w-10 h-10 rounded-full bg-gradient-to-b from-amber-500 to-amber-800 border-2 border-amber-200/75 shadow-[0_3px_0_#451A03,0_6px_12px_rgba(0,0,0,0.45)] flex items-center justify-center active:translate-y-[2px] transition"
   >
     <BackArrowIcon className="w-5 h-5" />
+  </button>
+);
+
+export const PauseHudButton: React.FC<{
+  onClick: () => void;
+  sizeClass?: string;
+  ariaLabel?: string;
+}> = ({ onClick, sizeClass = 'w-8 h-8', ariaLabel = 'Pause game' }) => (
+  <button
+    type="button"
+    data-hud-control="true"
+    onClick={(e) => {
+      e.stopPropagation();
+      sfx.click();
+      onClick();
+    }}
+    aria-label={ariaLabel}
+    className={`rounded-full bg-gradient-to-b from-[#4B3926] via-[#2A1F14] to-[#140E08] border border-[#D9A74A]/80 text-[#FDE68A] flex items-center justify-center shadow-[0_3px_10px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(254,240,138,0.35)] hover:border-amber-200 active:scale-95 transition shrink-0 ${sizeClass}`}
+  >
+    <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="currentColor" aria-hidden="true">
+      <rect x="3.5" y="3" width="3" height="10" rx="1" />
+      <rect x="9.5" y="3" width="3" height="10" rx="1" />
+    </svg>
+  </button>
+);
+
+export const SoundHudButton: React.FC<{
+  muted: boolean;
+  onToggle: () => void;
+  sizeClass?: string;
+}> = ({ muted, onToggle, sizeClass = 'w-8 h-8' }) => (
+  <button
+    type="button"
+    data-hud-control="true"
+    onClick={(e) => {
+      e.stopPropagation();
+      onToggle();
+    }}
+    aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+    className={`rounded-full bg-gradient-to-b from-[#4B3926] via-[#2A1F14] to-[#140E08] border border-[#D9A74A]/80 flex items-center justify-center shadow-[0_3px_10px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(254,240,138,0.35)] hover:border-amber-200 active:scale-95 transition shrink-0 ${sizeClass}`}
+  >
+    <SoundIcon className="w-4 h-4" muted={muted} />
   </button>
 );
 

@@ -83,6 +83,7 @@ import { BottomNav } from './components/BottomNav';
 import { ShopSettingsModal } from './components/ShopSettingsModal';
 import { PlayPassModal, WelcomePassExpiredModal } from './components/PlayPassModal';
 import { InviteToast } from './components/InviteToast';
+import { GameErrorBoundary } from './components/GameErrorBoundary';
 import { NinjaPlayLogo } from './assets/svg/NinjaPlayLogo';
 import { isPlayerLiveOnline } from './services/presenceService';
 import {
@@ -1609,69 +1610,86 @@ function NinjaPlayAppShell() {
                 )}
 
                 {screen === 'playing' && (
-                  <Suspense
-                    fallback={
-                      <div className="flex h-full items-center justify-center">
-                        <div className="hud-panel rounded-2xl px-5 py-3 font-display font-black text-xl text-amber-300 animate-pulse">
-                          LOADING ARENA...
-                        </div>
-                      </div>
-                    }
+                  <GameErrorBoundary
+                    resetKey={`${selectedGame}_${activeLevel}_${activeRoom?.code ?? 'solo'}`}
+                    gameName={selectedGame.toUpperCase()}
+                    onReturnToLobby={() => {
+                      const prevCode = activeRoomRef.current?.code;
+                      activeRoomRef.current = null;
+                      setActiveRoom(null);
+                      setActiveTrial(null);
+                      setActiveRival(null);
+                      if (prevCode) {
+                        navigateTo({ kind: 'room', roomCode: prevCode }, 'replace');
+                      } else {
+                        navigateTo({ kind: 'games' }, 'replace');
+                      }
+                    }}
                   >
-                    <ActiveGameComponent
-                      gameId={selectedGame}
-                      level={activeLevel}
-                      progress={progress}
-                      room={activeRoom}
-                      trialContext={activeTrial}
-                      rivalMode={activeRival}
-                      onExit={() => {
-                        const wasTrial = Boolean(activeTrialRef.current);
-                        const wasRival = Boolean(activeRival);
-                        const roomCode = activeRoomRef.current?.code;
-                        activeRoomRef.current = null;
-                        setActiveRoom(null);
-                        if (roomCode) {
-                          void backend.leaveRoom(roomCode, progress.playerId);
-                        }
-                        setActiveTrial(null);
-                        setActiveRival(null);
-                        navigateTo(
-                          wasTrial
-                            ? { kind: 'trials' }
-                            : wasRival
-                            ? { kind: 'games' }
-                            : { kind: 'map', gameId: selectedGame },
-                          'push'
-                        );
-                      }}
-                      onSwitchRival={() => {
-                        activeRoomRef.current = null;
-                        setActiveRoom(null);
-                        setActiveTrial(null);
-                        setActiveRival(null);
-                        setLauncherRequest({ gameId: selectedGame, mode: 'rival' });
-                        navigateTo({ kind: 'games' }, 'push');
-                      }}
-                      onWinLevel={handleWinLevel}
-                      onTrialComplete={handleTrialComplete}
-                      onProgressTick={handleProgressTick}
-                      onSelectNextLevel={(nextLv) => {
-                        if (
-                          selectedGame !== 'bingo25' &&
-                          selectedGame !== 'stackstorm' &&
-                          selectedGame !== 'glowtrails' &&
-                          selectedGame !== 'monsoonlane' &&
-                          selectedGame !== 'marblerush'
-                        ) {
-                          setSelectedGame('bingo25');
-                          setActiveLevel(progress.gameLevels.bingo25 ?? 1);
-                          return;
-                        }
-                        setActiveLevel(nextLv);
-                      }}
-                    />
-                  </Suspense>
+                    <Suspense
+                      fallback={
+                        <div className="flex h-full items-center justify-center">
+                          <div className="hud-panel rounded-2xl px-5 py-3 font-display font-black text-xl text-amber-300 animate-pulse">
+                            LOADING ARENA...
+                          </div>
+                        </div>
+                      }
+                    >
+                      <ActiveGameComponent
+                        gameId={selectedGame}
+                        level={activeLevel}
+                        progress={progress}
+                        room={activeRoom}
+                        trialContext={activeTrial}
+                        rivalMode={activeRival}
+                        onExit={() => {
+                          const wasTrial = Boolean(activeTrialRef.current);
+                          const wasRival = Boolean(activeRival);
+                          const roomCode = activeRoomRef.current?.code;
+                          activeRoomRef.current = null;
+                          setActiveRoom(null);
+                          if (roomCode) {
+                            void backend.leaveRoom(roomCode, progress.playerId);
+                          }
+                          setActiveTrial(null);
+                          setActiveRival(null);
+                          navigateTo(
+                            wasTrial
+                              ? { kind: 'trials' }
+                              : wasRival
+                              ? { kind: 'games' }
+                              : { kind: 'map', gameId: selectedGame },
+                            'push'
+                          );
+                        }}
+                        onSwitchRival={() => {
+                          activeRoomRef.current = null;
+                          setActiveRoom(null);
+                          setActiveTrial(null);
+                          setActiveRival(null);
+                          setLauncherRequest({ gameId: selectedGame, mode: 'rival' });
+                          navigateTo({ kind: 'games' }, 'push');
+                        }}
+                        onWinLevel={handleWinLevel}
+                        onTrialComplete={handleTrialComplete}
+                        onProgressTick={handleProgressTick}
+                        onSelectNextLevel={(nextLv) => {
+                          if (
+                            selectedGame !== 'bingo25' &&
+                            selectedGame !== 'stackstorm' &&
+                            selectedGame !== 'glowtrails' &&
+                            selectedGame !== 'monsoonlane' &&
+                            selectedGame !== 'marblerush'
+                          ) {
+                            setSelectedGame('bingo25');
+                            setActiveLevel(progress.gameLevels.bingo25 ?? 1);
+                            return;
+                          }
+                          setActiveLevel(nextLv);
+                        }}
+                      />
+                    </Suspense>
+                  </GameErrorBoundary>
                 )}
               </div>
 
