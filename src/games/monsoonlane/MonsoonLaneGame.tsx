@@ -8,6 +8,7 @@ import { GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
@@ -24,6 +25,17 @@ import {
   useGameTouchControls,
 } from '../../hooks/useGameTouchControls';
 
+interface RoomRunnerHud {
+  id: string;
+  name: string;
+  colorHex: string;
+  isSelf: boolean;
+  isTeammate: boolean;
+  teamName: 'GOLD' | 'EMERALD' | null;
+  progressPct: number;
+  kitesRescued: number;
+}
+
 interface HudSnapshot {
   remainingSec: number;
   livesRemaining: number;
@@ -32,6 +44,7 @@ interface HudSnapshot {
   coinsCollected: number;
   progressPct: number;
   rivalProgressPct: number;
+  roomRunners: RoomRunnerHud[];
 }
 
 interface MonsoonOutcome {
@@ -119,7 +132,13 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   const { burst, burstCenter } = useParticleBurst();
 
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
-  const isRoomMatch = Boolean(liveRoom);
+  const isRoomMatch = Boolean(initialRoom?.code || liveRoom?.code);
+  const effectiveRivalMode = isRoomMatch ? null : rivalMode;
+
+  const sortedRoomPlayers = useMemo(() => {
+    if (!isRoomMatch || !liveRoom) return [];
+    return sortRoomPlayersDeterministically(asArray(liveRoom.players));
+  }, [isRoomMatch, liveRoom]);
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<MonsoonOutcome | null>(null);
@@ -143,6 +162,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
     coinsCollected: 0,
     progressPct: 0,
     rivalProgressPct: 0,
+    roomRunners: [],
   });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -178,6 +198,38 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   useEffect(() => {
     rendererRef.current?.preloadPet(equippedPet);
   }, [equippedPet]);
+
+  // Sync deterministic real-player roster into engine whenever room updates (zero bots)
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng || !isRoomMatch || !liveRoom) return;
+    const roomMode = liveRoom.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+    const roster = sortedRoomPlayers.map((p) => {
+      const idMeta = getPlayerIdentity(p.id, activeProgress.playerId, sortedRoomPlayers, roomMode);
+      return {
+        playerId: p.id,
+        name: p.name,
+        heroId: p.heroId ?? 'kaze',
+        avatarId: p.avatarId ?? 'ninja_fox',
+        colorHex: idMeta.colorHex,
+        accentHex: idMeta.accentHex,
+        isTeammate: idMeta.isTeammate,
+        teamName: idMeta.teamName,
+      };
+    });
+    const selfMeta = getPlayerIdentity(
+      activeProgress.playerId,
+      activeProgress.playerId,
+      sortedRoomPlayers,
+      roomMode
+    );
+    eng.setRoomRoster(roster, activeProgress.playerId, {
+      colorHex: selfMeta.colorHex,
+      accentHex: selfMeta.accentHex,
+      label: selfMeta.label,
+      teamName: selfMeta.teamName,
+    });
+  }, [activeProgress.playerId, isRoomMatch, liveRoom, sortedRoomPlayers, runSeed]);
 
   // Publish courtyard presence cleanly
   useEffect(() => {
@@ -256,13 +308,13 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         elapsedSec,
         metricValue: eng.kitesRescued,
         trialContext,
-        rivalMode,
+        rivalMode: effectiveRivalMode,
       });
 
       const matchId = liveRoomRef.current?.code
         ? `${liveRoomRef.current.code}_${runSeedRef.current}`
-        : rivalMode
-        ? `monsoon_${rivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
+        : effectiveRivalMode
+        ? `monsoon_${effectiveRivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
         : `monsoon_${level}_${runSeedRef.current}`;
 
       setOutcome({
@@ -301,7 +353,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           gemsEarned: meta.gemsEarned,
           linesCompleted: Math.max(1, eng.kitesRescued),
           matchId,
-          rivalId: rivalMode?.rivalId,
+          rivalId: effectiveRivalMode?.rivalId,
         });
       } else {
         sfx.lose();
@@ -332,7 +384,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       onProgressTick,
       onTrialComplete,
       onWinLevel,
-      rivalMode,
+      effectiveRivalMode,
       trialContext,
     ]
   );
@@ -377,8 +429,39 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           // Triggered below via eng.ended
         },
       },
-      rivalMode
+      effectiveRivalMode
     );
+
+    if (isRoomMatch && liveRoomRef.current) {
+      const rNow = liveRoomRef.current;
+      const roomModeNow = rNow.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+      const ordered = sortRoomPlayersDeterministically(asArray(rNow.players));
+      const roster = ordered.map((p) => {
+        const idMeta = getPlayerIdentity(p.id, activeProgress.playerId, ordered, roomModeNow);
+        return {
+          playerId: p.id,
+          name: p.name,
+          heroId: p.heroId ?? 'kaze',
+          avatarId: p.avatarId ?? 'ninja_fox',
+          colorHex: idMeta.colorHex,
+          accentHex: idMeta.accentHex,
+          isTeammate: idMeta.isTeammate,
+          teamName: idMeta.teamName,
+        };
+      });
+      const selfMeta = getPlayerIdentity(
+        activeProgress.playerId,
+        activeProgress.playerId,
+        ordered,
+        roomModeNow
+      );
+      eng.setRoomRoster(roster, activeProgress.playerId, {
+        colorHex: selfMeta.colorHex,
+        accentHex: selfMeta.accentHex,
+        label: selfMeta.label,
+        teamName: selfMeta.teamName,
+      });
+    }
 
     const ren = new MonsoonLaneRenderer(equippedHeroRef.current, activeProgress.equippedPet);
     engineRef.current = eng;
@@ -392,6 +475,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       coinsCollected: 0,
       progressPct: 0,
       rivalProgressPct: 0,
+      roomRunners: [],
     });
 
     let rafId = 0;
@@ -427,6 +511,30 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
 
       if (now - lastHudSyncRef.current > 70) {
         lastHudSyncRef.current = now;
+        const currentRoomForHud = liveRoomRef.current;
+        let roomRunners: RoomRunnerHud[] = [];
+        if (currentRoomForHud?.code) {
+          const orderedPlayers = sortRoomPlayersDeterministically(asArray(currentRoomForHud.players));
+          const roomMode = currentRoomForHud.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+          roomRunners = orderedPlayers
+            .map((p) => {
+              const idMeta = getPlayerIdentity(p.id, activeProgress.playerId, orderedPlayers, roomMode);
+              const ghost = eng.ghosts.get(p.id);
+              const pct = idMeta.isSelf ? eng.getProgressPct() : ghost?.progressPct ?? 0;
+              const kites = idMeta.isSelf ? eng.kitesRescued : ghost?.kitesRescued ?? 0;
+              return {
+                id: p.id,
+                name: idMeta.label,
+                colorHex: idMeta.colorHex,
+                isSelf: idMeta.isSelf,
+                isTeammate: idMeta.isTeammate,
+                teamName: idMeta.teamName,
+                progressPct: Math.min(100, Math.max(0, Math.round(pct))),
+                kitesRescued: kites,
+              };
+            })
+            .sort((a, b) => b.progressPct - a.progressPct);
+        }
         setHud({
           remainingSec: Math.ceil(eng.remainingSec),
           livesRemaining: eng.livesRemaining,
@@ -435,6 +543,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           coinsCollected: eng.coinsCollected,
           progressPct: eng.getProgressPct(),
           rivalProgressPct: eng.getRivalProgressPct(),
+          roomRunners,
         });
       }
 
@@ -474,7 +583,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       rendererRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [levelCfg, runSeed, rivalMode?.rivalId]);
+  }, [levelCfg, runSeed, effectiveRivalMode?.rivalId, isRoomMatch]);
 
   // Desktop keyboard support (Arrow keys / WASD + Space)
   useEffect(() => {
@@ -677,8 +786,8 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                   ? trialContext.mode === 'gauntlet'
                     ? `G${trialContext.stageIndex}/5 • Lv. ${levelCfg.level}`
                     : `DUEL • Lv. ${levelCfg.level}`
-                  : rivalMode
-                  ? `VS ${rivalMode.name.toUpperCase()} • Lv. ${levelCfg.level}`
+                  : effectiveRivalMode
+                  ? `VS ${effectiveRivalMode.name.toUpperCase()} • Lv. ${levelCfg.level}`
                   : isRoomMatch
                   ? `R${liveRoom?.code} • Lv. ${levelCfg.level}`
                   : `Lv. ${levelCfg.level}`}
@@ -744,23 +853,79 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           </div>
         </div>
 
-        {/* Live Rival Progress Pill when racing Piku / Roko / Kaizen */}
-        {rivalMode && (
-          <div className="pointer-events-none flex justify-center pt-0.5">
-            <div className="px-3 py-1 rounded-full bg-[#0E131E]/90 border border-[#DAB36C]/50 flex items-center gap-2 shadow-md">
-              <img
-                src={rivalMode.portrait}
-                alt={rivalMode.name}
-                className="w-4 h-4 rounded-full object-contain bg-[#182032]"
-              />
-              <span className="font-display font-black text-[11px] tracking-wider text-[#FDE68A] tabular-nums">
-                {rivalMode.name.toUpperCase()} &bull; {hud.rivalProgressPct}%
-              </span>
-              <span className="text-[10px] font-bold text-slate-300 tabular-nums">
-                YOU {hud.progressPct}%
-              </span>
+        {/* Real-Player Summit Progress Bar (Multiplayer Room) OR Live VS Rival Pill */}
+        {isRoomMatch && (hud.roomRunners.length > 0 || sortedRoomPlayers.length > 0) ? (
+          <div className="pointer-events-none flex justify-center pt-0.5 px-1">
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar px-2.5 py-1 rounded-full bg-[#0E131E]/90 border border-[#DAB36C]/45 shadow-md max-w-full">
+              {(hud.roomRunners.length > 0
+                ? hud.roomRunners
+                : sortedRoomPlayers.map((p) => {
+                    const roomMode = liveRoom?.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+                    const idMeta = getPlayerIdentity(p.id, activeProgress.playerId, sortedRoomPlayers, roomMode);
+                    return {
+                      id: p.id,
+                      name: idMeta.label,
+                      colorHex: idMeta.colorHex,
+                      isSelf: idMeta.isSelf,
+                      isTeammate: idMeta.isTeammate,
+                      teamName: idMeta.teamName,
+                      progressPct: 0,
+                      kitesRescued: 0,
+                    };
+                  })
+              ).map((runner) => (
+                <div
+                  key={runner.id}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 border ${
+                    runner.isSelf
+                      ? 'bg-[#1D160B] border-[#F6D365]/60 text-[#FEF3C7]'
+                      : 'bg-slate-900/80 border-slate-700/80 text-slate-200'
+                  }`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: runner.colorHex }}
+                  />
+                  <span className="truncate max-w-[68px] uppercase tracking-wider">
+                    {runner.name}
+                  </span>
+                  {runner.isSelf && (
+                    <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight">
+                      YOU
+                    </span>
+                  )}
+                  {runner.teamName && !runner.isSelf && (
+                    <span
+                      className={`text-[8px] font-black uppercase ${
+                        runner.teamName === 'GOLD' ? 'text-amber-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {runner.teamName === 'GOLD' ? 'G' : 'E'}
+                    </span>
+                  )}
+                  <span className="text-amber-200 tabular-nums">{runner.progressPct}%</span>
+                </div>
+              ))}
             </div>
           </div>
+        ) : (
+          effectiveRivalMode && (
+            <div className="pointer-events-none flex justify-center pt-0.5">
+              <div className="px-3 py-1 rounded-full bg-[#0E131E]/90 border border-[#DAB36C]/50 flex items-center gap-2 shadow-md">
+                <img
+                  src={effectiveRivalMode.portrait}
+                  alt={effectiveRivalMode.name}
+                  className="w-4 h-4 rounded-full object-contain bg-[#182032]"
+                />
+                <span className="font-display font-black text-[11px] tracking-wider text-[#FDE68A] tabular-nums">
+                  {effectiveRivalMode.name.toUpperCase()} &bull; {hud.rivalProgressPct}%
+                </span>
+                <span className="text-[10px] font-bold text-slate-300 tabular-nums">
+                  YOU {hud.progressPct}%
+                </span>
+              </div>
+            </div>
+          )
         )}
       </header>
 
@@ -872,10 +1037,10 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                 : trialContext.mode === 'bounty'
                 ? 'STAKE LOST'
                 : 'STAGE FAILED'
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
                 ? 'VICTORY!'
-                : `${rivalMode.name.toUpperCase()} WON!`
+                : `${effectiveRivalMode.name.toUpperCase()} WON!`
               : outcome.won
               ? 'VICTORY!'
               : outcome.reason === 'no_lives'
@@ -891,10 +1056,10 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                   ? `Defeated ${trialContext.rivalName} • ${trialContext.targetDesc}`
                   : `Missed ${trialContext.targetDesc} • Stake forfeited`
                 : `Gauntlet Stage ${trialContext.stageIndex}/5 • ${outcome.kitesRescued}/${outcome.totalKites} Kites`
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
-                ? `DEFEATED ${rivalMode.name.toUpperCase()}!`
-                : `${rivalMode.name} reached the kite first • Rematch!`
+                ? `DEFEATED ${effectiveRivalMode.name.toUpperCase()}!`
+                : `${effectiveRivalMode.name} reached the kite first • Rematch!`
               : outcome.won
               ? `Monsoon Lane • Level ${level} Cleared`
               : `Rescued ${outcome.kitesRescued} / ${outcome.totalKites} Kites • ${outcome.coinsCollected} Coins`
@@ -906,8 +1071,8 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           statSublabel={
             trialContext
               ? trialContext.targetDesc
-              : rivalMode
-              ? `Duel vs ${rivalMode.name}`
+              : effectiveRivalMode
+              ? `Duel vs ${effectiveRivalMode.name}`
               : `${outcome.coinsCollected} Paw Coins`
           }
           gameId="monsoonlane"
@@ -918,7 +1083,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
                 ? 'CLAIM GAUNTLET VAULT'
                 : 'BACK TO TRIALS'
-              : rivalMode
+              : effectiveRivalMode
               ? 'REMATCH'
               : outcome.won
               ? `NEXT LEVEL (LV. ${level + 1})`
@@ -927,7 +1092,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           onPrimaryAction={() => {
             if (trialContext) {
               onExit();
-            } else if (rivalMode) {
+            } else if (effectiveRivalMode) {
               handleRetry();
             } else if (outcome.won) {
               onSelectNextLevel(level + 1);
@@ -937,17 +1102,17 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
             }
           }}
           secondaryActionLabel={
-            rivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
+            effectiveRivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
           }
           onSecondaryAction={
-            rivalMode
+            effectiveRivalMode
               ? () => (onSwitchRival ? onSwitchRival() : onExit())
               : !trialContext && outcome.won
               ? handleRetry
               : undefined
           }
           onExitHome={onExit}
-          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : rivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
+          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />
       )}
 

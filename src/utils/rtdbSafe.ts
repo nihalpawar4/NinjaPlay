@@ -93,6 +93,9 @@ export function normalizeBingoMatchState(raw: unknown): BingoMatchState | undefi
   const players = asRecord<{ score?: number; linesCount?: number; ready?: boolean }>(
     r.players as Record<string, { score?: number; linesCount?: number; ready?: boolean }> | null | undefined
   );
+  const calledNumberColors = asRecord<string>(
+    r.calledNumberColors as Record<string, string> | null | undefined
+  );
 
   return {
     matchId: String(r.matchId ?? `m_${Date.now()}`),
@@ -120,8 +123,11 @@ export function normalizeBingoMatchState(raw: unknown): BingoMatchState | undefi
     winners,
     winnerId: typeof r.winnerId === 'string' && r.winnerId ? r.winnerId : null,
     lastCalledBy: typeof r.lastCalledBy === 'string' ? r.lastCalledBy : undefined,
+    lastCalledByUid:
+      typeof r.lastCalledByUid === 'string' && r.lastCalledByUid ? r.lastCalledByUid : undefined,
     lastCalledNumber:
       typeof r.lastCalledNumber === 'number' ? r.lastCalledNumber : undefined,
+    calledNumberColors,
   };
 }
 

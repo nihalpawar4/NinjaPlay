@@ -34,6 +34,7 @@ import {
   sanitizeForRtdb,
 } from './presenceService';
 import { asArray } from '../utils/rtdbSafe';
+import { sortRoomPlayersDeterministically } from '../utils/playerIdentity';
 import { GAMES_CATALOG } from '../games/registry';
 import {
   get,
@@ -1088,6 +1089,19 @@ class NinjaBackendService {
     ).catch(() => {});
   }
 
+  public async updateStackHeightScore(
+    code: string,
+    playerId: string,
+    heightM: number
+  ): Promise<void> {
+    const upper = code.toUpperCase();
+    const safeHeight = Number.isFinite(heightM) ? Math.max(0, Number(heightM.toFixed(2))) : 0;
+    await set(
+      ref(rtdb, `rooms/${upper}/stackStormMatch/scores/${playerId}`),
+      sanitizeForRtdb(safeHeight)
+    ).catch(() => {});
+  }
+
   public async startRoomMatch(code: string): Promise<GameRoom | null> {
     const upper = code.toUpperCase();
     let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
@@ -1097,7 +1111,7 @@ class NinjaBackendService {
     } catch {
       // ignore
     }
-    const roomPlayers = asArray(room?.players);
+    const roomPlayers = sortRoomPlayersDeterministically(asArray(room?.players));
     if (!room || roomPlayers.length < 2) return null;
 
     const now = Date.now();

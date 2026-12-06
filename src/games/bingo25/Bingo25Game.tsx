@@ -25,6 +25,7 @@ import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../component
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord, normalizeBingoMatchState } from '../../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
@@ -109,8 +110,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const levelConfig = useMemo(() => getBingo25Level(level), [level]);
   const { burstCenter } = useParticleBurst();
 
-  const isMultiplayer = Boolean(room);
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(room ?? null);
+  const isMultiplayer = Boolean(room?.code || liveRoom?.code);
+  const effectiveRivalMode = isMultiplayer ? null : rivalMode;
   const [match, setMatch] = useState<BingoMatchState>(() => {
     const normalized = room?.matchState ? normalizeBingoMatchState(room.matchState) : undefined;
     if (normalized) return normalized;
@@ -142,7 +144,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       progress.playerId,
       progress.playerName,
       progress.avatarId,
-      rivalMode
+      effectiveRivalMode
     );
   });
   const [selectedNumber, setSelectedNumber] = useState<number | null>(null);
@@ -183,13 +185,48 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const radialCircleRef = useRef<SVGCircleElement | null>(null);
   const roomRef = useRef<GameRoom | null>(liveRoom);
   roomRef.current = liveRoom;
+  const isMultiplayerRef = useRef<boolean>(isMultiplayer);
+  isMultiplayerRef.current = isMultiplayer;
   const lastPointerTileRef = useRef<{ num: number; at: number } | null>(null);
   const lastPointerCallAtRef = useRef<number>(0);
 
-  const safeParticipants = useMemo(
-    () => asArray<BingoParticipantState>(match.participants),
-    [match.participants]
-  );
+  const sortedRoomPlayers = useMemo(() => {
+    if (!isMultiplayer) return [];
+    return sortRoomPlayersDeterministically(asArray((liveRoom ?? room)?.players));
+  }, [isMultiplayer, liveRoom, room]);
+
+  const safeParticipants = useMemo(() => {
+    const raw = asArray<BingoParticipantState>(match.participants);
+    if (!isMultiplayer) return raw;
+    const realOnly = raw.filter((p) => !p.isBot);
+    if (sortedRoomPlayers.length === 0) return realOnly;
+    const orderIdx = new Map(sortedRoomPlayers.map((rp, idx) => [rp.id, idx]));
+    return [...realOnly].sort(
+      (a, b) => (orderIdx.get(a.id) ?? 999) - (orderIdx.get(b.id) ?? 999)
+    );
+  }, [isMultiplayer, match.participants, sortedRoomPlayers]);
+
+  const playerIdentityMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getPlayerIdentity>>();
+    if (!isMultiplayer) return map;
+    const roomMode = (liveRoom ?? room)?.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+    const rosterForIdentity =
+      sortedRoomPlayers.length > 0
+        ? sortedRoomPlayers
+        : safeParticipants.map((p) => ({
+            id: p.id,
+            name: p.name,
+            avatarId: p.avatarId,
+            level: 1,
+            isHost: false,
+            ready: true,
+          }));
+    for (const p of safeParticipants) {
+      map.set(p.id, getPlayerIdentity(p.id, progress.playerId, rosterForIdentity, roomMode));
+    }
+    return map;
+  }, [isMultiplayer, liveRoom, progress.playerId, room, safeParticipants, sortedRoomPlayers]);
+
   const safeCalledNumbers = useMemo(
     () => asArray<number>(match.calledNumbers),
     [match.calledNumbers]
@@ -199,9 +236,18 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
     [match.bonusGemNumbers]
   );
   const safeTurnOrder = useMemo(() => {
+    if (isMultiplayer) {
+      const realIds = new Set(safeParticipants.map((p) => p.id));
+      const baseOrder = asArray<string>(match.turnOrder).filter((id) => realIds.has(id));
+      if (sortedRoomPlayers.length > 0) {
+        return sortedRoomPlayers.map((rp) => rp.id);
+      }
+      if (baseOrder.length > 0) return baseOrder;
+      return safeParticipants.map((p) => p.id);
+    }
     const order = asArray<string>(match.turnOrder);
     return order.length > 0 ? order : safeParticipants.map((p) => p.id);
-  }, [match.turnOrder, safeParticipants]);
+  }, [isMultiplayer, match.turnOrder, safeParticipants, sortedRoomPlayers]);
   const safeWinners = useMemo(() => asArray<string>(match.winners), [match.winners]);
   const safeRoomPlayers = useMemo(
     () => asArray((liveRoom ?? room)?.players),
@@ -222,6 +268,10 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       ? safeParticipants[(match.turnIndex ?? 0) % safeParticipants.length]
       : undefined);
   const calledSet = useMemo(() => new Set(safeCalledNumbers), [safeCalledNumbers]);
+  const safeCalledNumberColors = useMemo(
+    () => asRecord<string>(match.calledNumberColors),
+    [match.calledNumberColors]
+  );
   const targetLines = match.targetLinesNeeded ?? levelConfig.targetLinesNeeded;
   const anyLineCompleted = safeParticipants.some((p) => (p.linesCount ?? 0) >= 1);
 
@@ -292,11 +342,11 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           setPhaseSafe('PLAYER_TURN');
         }
       } else {
-        turnRemainingMsRef.current = fullTurnMs;
+        turnRemainingMsRef.current = effectiveRem;
         botTargetMsRef.current = rollBotThinkDurationMs();
         botElapsedMsRef.current = 0;
-        urgentTickSecondRef.current = baseTurnSec;
-        setSecondsLeft(baseTurnSec);
+        urgentTickSecondRef.current = Math.max(0, Math.ceil(effectiveRem / 1000));
+        setSecondsLeft(Math.max(0, Math.ceil(effectiveRem / 1000)));
         setIsUrgentTime(false);
 
         if (pausedRef.current) {
@@ -379,13 +429,13 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         progress.playerId,
         progress.playerName,
         progress.avatarId,
-        rivalMode
+        effectiveRivalMode
       );
       matchRef.current = fresh;
       setMatch(fresh);
       enterNextTurnPhase(fresh, Math.max(4, fresh.turnSeconds || 5) * 1000);
     },
-    [enterNextTurnPhase, progress.avatarId, progress.playerId, progress.playerName, rivalMode]
+    [enterNextTurnPhase, progress.avatarId, progress.playerId, progress.playerName, effectiveRivalMode]
   );
 
   useEffect(() => {
@@ -395,7 +445,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       enterNextTurnPhase(matchRef.current, Math.max(4, matchRef.current.turnSeconds || 5) * 1000);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [level, room?.code, rivalMode?.rivalId]);
+  }, [level, room?.code, effectiveRivalMode?.rivalId]);
 
   // Pause & Resume handler synchronized seamlessly with HowToPlayModal
   useEffect(() => {
@@ -522,6 +572,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         };
       });
 
+      const callerColorHex =
+        playerIdentityMap.get(caller.id)?.colorHex ?? '#FBBF24';
+
       const updated: BingoMatchState = {
         ...prev,
         calledNumbers: nextCalled,
@@ -538,7 +591,12 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         winners: winnerId ? [winnerId] : [],
         winnerId,
         lastCalledBy: caller.name,
+        lastCalledByUid: caller.id,
         lastCalledNumber: num,
+        calledNumberColors: {
+          ...asRecord<string>(prev.calledNumberColors),
+          [String(num)]: callerColorHex,
+        },
       };
 
       matchRef.current = updated;
@@ -560,7 +618,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         });
       }
     },
-    [burstCenter, levelConfig.targetLinesNeeded, levelConfig.turnSeconds, onProgressTick, progress.playerId, setPhaseSafe]
+    [burstCenter, levelConfig.targetLinesNeeded, levelConfig.turnSeconds, onProgressTick, playerIdentityMap, progress.playerId, setPhaseSafe]
   );
 
   // Dispatch Win / Loss atomic ledger payout once match concludes
@@ -588,7 +646,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       closeEffort: myLines >= 1,
       metricValue: callsUsed,
       trialContext,
-      rivalMode,
+      rivalMode: effectiveRivalMode,
     });
 
     if (meta.isTrial) {
@@ -619,7 +677,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         gemsEarned: meta.gemsEarned,
         linesCompleted: myLines,
         matchId: match.matchId,
-        rivalId: rivalMode?.rivalId,
+        rivalId: effectiveRivalMode?.rivalId,
       });
     } else {
       sfx.lose();
@@ -628,6 +686,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   }, [
     bonusGemsCollected,
     burstCenter,
+    effectiveRivalMode,
     liveRoom,
     match.level,
     match.matchId,
@@ -637,7 +696,6 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
     onTrialComplete,
     onWinLevel,
     progress,
-    rivalMode,
     room,
     safeCalledNumbers.length,
     safeRoomPlayers,
@@ -696,22 +754,36 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             enterNextTurnPhase(curMatch, curTurnMs);
           }
         } else if (curPhase === 'BOT_TURN') {
-          const isHostAllowed = !roomRef.current || roomRef.current.hostId === progress.playerId;
+          if (isMultiplayerRef.current) {
+            // Live room: wait for real friend's turn & update passive countdown cleanly (zero bots)
+            if (active?.id === progress.playerId) {
+              enterNextTurnPhase(curMatch, curTurnMs);
+            } else {
+              turnRemainingMsRef.current = Math.max(0, turnRemainingMsRef.current - dtMs);
+              const wholeSec = Math.max(0, Math.ceil(turnRemainingMsRef.current / 1000));
+              if (wholeSec !== urgentTickSecondRef.current) {
+                urgentTickSecondRef.current = wholeSec;
+                setSecondsLeft(wholeSec);
+              }
+            }
+          } else {
+            const isHostAllowed = !roomRef.current || roomRef.current.hostId === progress.playerId;
 
-          if (!active?.isBot) {
-            enterNextTurnPhase(curMatch, curTurnMs);
-          } else if (isHostAllowed) {
-            botElapsedMsRef.current += dtMs;
-            if (botElapsedMsRef.current >= botTargetMsRef.current) {
-              const curSet = new Set(curCalled);
-              const pick = chooseBotCallNumber(
-                asArray<number>(active.board),
-                curSet,
-                rivalMode ? rivalMode.skillFactor : levelConfig.botIQ,
-                curLocked
-              );
-              sfx.softTap();
-              commitCallNumber(pick, active);
+            if (!active?.isBot) {
+              enterNextTurnPhase(curMatch, curTurnMs);
+            } else if (isHostAllowed) {
+              botElapsedMsRef.current += dtMs;
+              if (botElapsedMsRef.current >= botTargetMsRef.current) {
+                const curSet = new Set(curCalled);
+                const pick = chooseBotCallNumber(
+                  asArray<number>(active.board),
+                  curSet,
+                  effectiveRivalMode ? effectiveRivalMode.skillFactor : levelConfig.botIQ,
+                  curLocked
+                );
+                sfx.softTap();
+                commitCallNumber(pick, active);
+              }
             }
           }
         } else if (curPhase === 'PLAYER_TURN') {
@@ -764,7 +836,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
     rafId = window.requestAnimationFrame(step);
     return () => window.cancelAnimationFrame(rafId);
-  }, [commitCallNumber, enterNextTurnPhase, levelConfig.botIQ, progress.playerId, rivalMode]);
+  }, [commitCallNumber, effectiveRivalMode, enterNextTurnPhase, levelConfig.botIQ, progress.playerId]);
 
   const handleTileTap = (num: number) => {
     if (isSyncingMultiplayer || safeWinnerId || calledSet.has(num) || !myParticipant) return;
@@ -826,12 +898,13 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const callsUsed = safeCalledNumbers.length;
   const earnedStars = humanWon ? (callsUsed <= 16 ? 3 : callsUsed <= 20 ? 2 : 1) : 0;
 
-  // Compact responsive display roster (up to 4 visible evenly spaced portraits with human prioritized)
+  // Compact responsive display roster (all real players in multiplayer rooms; up to 4 in Solo)
   const visibleRoster = useMemo(() => {
+    if (isMultiplayer) return safeParticipants;
     if (safeParticipants.length <= 4) return safeParticipants;
     const withoutMe = safeParticipants.filter((p) => p.id !== myParticipant?.id).slice(0, 3);
     return myParticipant ? [myParticipant, ...withoutMe] : safeParticipants.slice(0, 4);
-  }, [safeParticipants, myParticipant]);
+  }, [isMultiplayer, safeParticipants, myParticipant]);
 
   if (isSyncingMultiplayer) {
     return (
@@ -951,7 +1024,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 : 'bg-gradient-to-b from-[#0C5E44] to-[#063325] border-[#34D399]/80 text-white'
             }`}
           >
-            {String(isPlayerTurnActive ? secondsLeft : match.turnSeconds || 5).padStart(2, '0')}s
+            {String(secondsLeft).padStart(2, '0')}s
           </div>
         </div>
       </header>
@@ -965,7 +1038,11 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
       {/* 2. PLAYER TURN STRIP WITH 60 FPS SVG RADIAL PROGRESS RING */}
       <div className="relative z-20 shrink-0 mx-3.5 mt-1.5 rounded-2xl bg-[#0B111C]/86 backdrop-blur-md border border-[#C6933E]/55 px-2.5 py-2 shadow-[0_10px_24px_rgba(0,0,0,0.55),inset_0_1px_0_rgba(254,243,199,0.2)]">
-        <div className="flex items-start justify-around gap-1.5">
+        <div
+          className={`flex items-start gap-1.5 ${
+            visibleRoster.length > 4 ? 'overflow-x-auto no-scrollbar justify-start' : 'justify-around'
+          }`}
+        >
           {visibleRoster.map((p) => {
             const isTurn =
               !safeWinnerId &&
@@ -973,22 +1050,21 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
               phaseUi !== 'MATCH_END';
             const isHumanTurn = isTurn && p.id === progress.playerId;
             const ringUrgent = isHumanTurn && isUrgentTime;
+            const idMeta = playerIdentityMap.get(p.id);
+            const playerColorHex = idMeta?.colorHex;
+            const isSelf = idMeta?.isSelf ?? p.id === progress.playerId;
 
             return (
               <div
                 key={p.id}
-                className="relative flex flex-col items-center min-w-[66px] max-w-[84px]"
+                className="relative flex flex-col items-center min-w-[64px] max-w-[84px] shrink-0"
               >
                 <div className="relative w-[54px] h-[54px] flex items-center justify-center">
-                  {/* Live 60 FPS Radial 5-Second Progress Ring */}
+                  {/* Live 60 FPS Radial Progress Ring */}
                   {isTurn ? (
                     <svg
                       viewBox="0 0 60 60"
-                      className={`pointer-events-none absolute inset-0 w-full h-full -rotate-90 transition-colors ${
-                        ringUrgent
-                          ? 'drop-shadow-[0_0_10px_rgba(255,90,78,0.9)]'
-                          : 'drop-shadow-[0_0_10px_rgba(52,211,153,0.75)]'
-                      }`}
+                      className="pointer-events-none absolute inset-0 w-full h-full -rotate-90 transition-colors"
                       aria-hidden="true"
                     >
                       <circle
@@ -1005,7 +1081,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                         cy="30"
                         r={RING_RADIUS}
                         fill="none"
-                        stroke={ringUrgent ? '#FF5A4E' : '#34D399'}
+                        stroke={ringUrgent ? '#FF5A4E' : playerColorHex ?? '#34D399'}
                         strokeWidth="3.8"
                         strokeLinecap="round"
                         strokeDasharray={RING_CIRCUMFERENCE}
@@ -1016,11 +1092,13 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
 
                   {/* Ornate Portrait Medallion */}
                   <div
-                    className={`w-11 h-11 rounded-full p-[2px] transition-transform ${
-                      isTurn
-                        ? 'scale-105 bg-gradient-to-b from-[#FEF08A] via-[#F59E0B] to-[#92400E]'
-                        : 'bg-gradient-to-b from-[#9B7332] via-[#5E441D] to-[#271C0B]'
+                    className={`w-11 h-11 rounded-full p-[2px] border-2 transition-transform ${
+                      isTurn ? 'scale-105 bg-[#1D160B]' : 'bg-[#0E1420]'
                     }`}
+                    style={{
+                      borderColor:
+                        playerColorHex ?? (isTurn ? '#F59E0B' : 'rgba(155, 115, 50, 0.7)'),
+                    }}
                   >
                     <div className="w-full h-full rounded-full overflow-hidden bg-slate-900 border border-slate-950 flex items-center justify-center">
                       {!p.isHuman && p.portraitSrc ? (
@@ -1035,15 +1113,31 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                     </div>
                   </div>
 
+                  {/* Deterministic Player Color Dot */}
+                  {playerColorHex && (
+                    <span
+                      className="absolute top-0.5 right-0.5 w-2.5 h-2.5 rounded-full border border-[#0B111C]"
+                      style={{ backgroundColor: playerColorHex }}
+                    />
+                  )}
+
                   {/* Line Progress Badge on Lower-Right Rim */}
                   <span className="absolute -bottom-0.5 -right-1 px-1.5 py-[1px] rounded-full bg-[#090F1A] border border-[#C6933E]/85 text-[9px] font-black text-amber-100 tabular-nums shadow">
                     {p.linesCount}/{targetLines}
                   </span>
                 </div>
 
-                <span className="mt-1 font-sans font-bold text-[10.5px] text-slate-100 truncate max-w-full leading-tight">
-                  {p.name}
-                </span>
+                <div className="mt-1 flex items-center justify-center gap-1 max-w-full">
+                  <span className="font-sans font-bold text-[10.5px] text-slate-100 truncate max-w-[60px] leading-tight">
+                    {p.name}
+                  </span>
+                  {isMultiplayer && isSelf && (
+                    <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight shrink-0">
+                      YOU
+                    </span>
+                  )}
+                </div>
+
                 {(liveRoom ?? room)?.roomFormat === 'team_2v2' && (() => {
                   const pTeam = safeRoomPlayers.find((rp) => rp.id === p.id)?.team ?? 'gold';
                   return (
@@ -1059,9 +1153,16 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                   );
                 })()}
 
-                {isHumanTurn && (
-                  <span className="mt-0.5 px-2 py-[1px] rounded-full bg-gradient-to-r from-[#D97706] via-[#FDE047] to-[#D97706] text-[#2A1503] font-display font-black text-[9px] tracking-wider leading-tight shadow">
-                    YOUR TURN
+                {isTurn && (
+                  <span
+                    className="mt-0.5 px-2 py-[1px] rounded-full text-[#17120A] font-display font-black text-[9px] tracking-wider leading-tight shadow"
+                    style={{
+                      backgroundColor: isHumanTurn
+                        ? '#F6D365'
+                        : playerColorHex ?? '#F59E0B',
+                    }}
+                  >
+                    {isHumanTurn ? 'YOUR TURN' : 'TURN'}
                   </span>
                 )}
               </div>
@@ -1070,9 +1171,26 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
         </div>
       </div>
 
-      {/* 3. COMPACT LIVE TURN-FLOW TICKER PILL */}
-      <div className="relative z-20 shrink-0 -mb-2.5 mt-1 flex justify-center px-4">
-        <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-[#0B121D]/95 backdrop-blur-md border border-[#C6933E]/70 shadow-[0_6px_18px_rgba(0,0,0,0.7)] max-w-full">
+      {/* 3. COMPACT LIVE ACTIVE TURN & TICKER PILL */}
+      <div className="relative z-20 shrink-0 -mb-2.5 mt-1 flex items-center justify-center gap-1.5 px-3 max-w-full">
+        {!safeWinnerId && activeParticipant && (
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#121927]/95 border border-[#C6933E]/75 shadow shrink-0">
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{
+                backgroundColor:
+                  playerIdentityMap.get(activeParticipant.id)?.colorHex ??
+                  (isPlayerTurnActive ? '#F6D365' : '#34D399'),
+              }}
+            />
+            <span className="font-display font-black text-[10.5px] tracking-wider uppercase text-amber-100 tabular-nums whitespace-nowrap">
+              {isPlayerTurnActive
+                ? `YOUR TURN • ${String(secondsLeft).padStart(2, '0')}s`
+                : `${activeParticipant.name.toUpperCase()}'S TURN • ${String(secondsLeft).padStart(2, '0')}s`}
+            </span>
+          </div>
+        )}
+        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0B121D]/95 backdrop-blur-md border border-[#C6933E]/60 shadow-[0_6px_18px_rgba(0,0,0,0.7)] max-w-full min-w-0">
           <span className="font-sans font-extrabold text-[11px] text-amber-100 tracking-wide truncate">
             {tickerText}
           </span>
@@ -1097,9 +1215,14 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 const marked = calledSet.has(num);
                 const inCompletedLine = completedLineCells.has(idx);
                 const selected = selectedNumber === num;
-                const isJustCalled = justCalledTile === num;
+                const isJustCalled = justCalledTile === num || (marked && match.lastCalledNumber === num);
                 const isBonus = safeBonusGemNumbers.includes(num);
                 const isLockedCenter = effectiveLockedNumber === num;
+                const callerColorHex =
+                  safeCalledNumberColors[String(num)] ??
+                  (isJustCalled && match.lastCalledByUid
+                    ? playerIdentityMap.get(match.lastCalledByUid)?.colorHex
+                    : undefined);
 
                 return (
                   <button
@@ -1133,14 +1256,25 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                       {num}
                     </span>
 
-                    {/* Radiant Pulsing Golden Halo Ring on Selected or Pre-Selected Tile */}
-                    {selected && !marked && (
-                      <span className="pointer-events-none absolute -inset-1 rounded-full border-[3px] border-[#FEF08A] shadow-[0_0_20px_rgba(250,204,21,0.92),inset_0_0_12px_rgba(254,240,138,0.65)] animate-pulse z-20" />
+                    {/* Caller Identity Color Pip on Called Tiles */}
+                    {marked && callerColorHex && (
+                      <span
+                        className="pointer-events-none absolute top-1 left-1 w-2 h-2 rounded-full border border-[#0B111C] z-20"
+                        style={{ backgroundColor: callerColorHex }}
+                      />
                     )}
 
-                    {/* Fresh Call Impact Ripple */}
+                    {/* Crisp Selection Ring on Pending Tile */}
+                    {selected && !marked && (
+                      <span className="pointer-events-none absolute -inset-0.5 rounded-xl border-2 border-[#FEF08A] z-20" />
+                    )}
+
+                    {/* Most Recently Called Tile Highlight in Caller Color */}
                     {isJustCalled && (
-                      <span className="pointer-events-none absolute -inset-1.5 rounded-2xl border-2 border-[#FEF08A] bg-amber-300/20 animate-ping z-20" />
+                      <span
+                        className="pointer-events-none absolute -inset-0.5 rounded-xl border-[2.5px] z-20"
+                        style={{ borderColor: callerColorHex ?? '#FEF08A' }}
+                      />
                     )}
 
                     {/* Miniature Bonus Gem Marker */}
@@ -1310,7 +1444,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           closeEffort: myParticipant.linesCount >= 1,
           metricValue: callsUsed,
           trialContext,
-          rivalMode,
+          rivalMode: effectiveRivalMode,
         });
         const goldTeamLines = safeParticipants
           .filter((p) => (safeRoomPlayers.find((rp) => rp.id === p.id)?.team ?? 'gold') === 'gold')
@@ -1347,7 +1481,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 ? trialContext.mode === 'gauntlet' && resultMeta.won && trialContext.stageIndex === 5
                   ? 'CLAIM GAUNTLET VAULT'
                   : 'BACK TO TRIALS'
-                : rivalMode
+                : effectiveRivalMode
                 ? 'REMATCH'
                 : resultMeta.won && !room
                 ? `NEXT LEVEL (LV. ${match.level + 1})`
@@ -1356,7 +1490,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             onPrimaryAction={() => {
               if (trialContext) {
                 onExit();
-              } else if (rivalMode) {
+              } else if (effectiveRivalMode) {
                 restartSoloMatch(match.level);
               } else if (resultMeta.won && !room) {
                 onSelectNextLevel(match.level + 1);
@@ -1365,21 +1499,21 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
               }
             }}
             secondaryActionLabel={
-              rivalMode
+              effectiveRivalMode
                 ? 'SWITCH RIVAL'
                 : !trialContext && resultMeta.won && !room
                 ? 'REPLAY'
                 : undefined
             }
             onSecondaryAction={
-              rivalMode
+              effectiveRivalMode
                 ? () => (onSwitchRival ? onSwitchRival() : onExit())
                 : !trialContext && resultMeta.won && !room
                 ? () => restartSoloMatch(match.level)
                 : undefined
             }
             onExitHome={onExit}
-            exitHomeLabel={trialContext ? 'BACK TO TRIALS' : rivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
+            exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
           />
         );
       })()}

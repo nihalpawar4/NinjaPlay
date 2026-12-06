@@ -33,8 +33,18 @@ const MARBLE_SWIRL_THEMES = [
   },
 ];
 
-function createSwirlMarbleTexture(themeIdx: number): THREE.CanvasTexture {
-  const th = MARBLE_SWIRL_THEMES[themeIdx % MARBLE_SWIRL_THEMES.length];
+function createSwirlMarbleTexture(
+  themeIdx: number,
+  customHex?: string,
+  customAccentHex?: string
+): THREE.CanvasTexture {
+  const th = customHex
+    ? {
+        base: customHex,
+        swirlA: customAccentHex ?? '#FFFBEB',
+        swirlB: customHex,
+      }
+    : MARBLE_SWIRL_THEMES[themeIdx % MARBLE_SWIRL_THEMES.length];
   const canvas = document.createElement('canvas');
   canvas.width = 512;
   canvas.height = 512;
@@ -187,6 +197,8 @@ export class MarbleRushRenderer {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly marbleMeshes: THREE.Mesh[] = [];
   private readonly shadowMeshes: THREE.Mesh[] = [];
+  private selfRingMesh: THREE.Mesh | null = null;
+  private selfMarbleIdx = 0;
   private readonly vortexDiscs: THREE.Mesh[] = [];
   private readonly gemMeshes: Array<{ id: string; mesh: THREE.Mesh }> = [];
   private readonly obstacleMeshes: Array<{
@@ -529,13 +541,15 @@ export class MarbleRushRenderer {
       depthWrite: false,
     });
 
-    for (const m of physics.marbles) {
-      const tex = createSwirlMarbleTexture(m.colorIdx);
+    for (let idx = 0; idx < physics.marbles.length; idx++) {
+      const m = physics.marbles[idx];
+      const tex = createSwirlMarbleTexture(m.colorIdx, m.colorHex, m.accentHex);
       const th = MARBLE_SWIRL_THEMES[m.colorIdx % MARBLE_SWIRL_THEMES.length];
+      const emissiveHex = m.colorHex ?? th.emissive;
       const mat = new THREE.MeshPhysicalMaterial({
         map: tex,
-        emissive: th.emissive,
-        emissiveIntensity: m.isHuman ? 0.24 : 0.15,
+        emissive: emissiveHex,
+        emissiveIntensity: m.isHuman ? 0.26 : 0.16,
         roughness: 0.06,
         metalness: 0.08,
         clearcoat: 1.0,
@@ -547,6 +561,22 @@ export class MarbleRushRenderer {
       mesh.position.set(m.worldX, m.worldY, m.worldZ);
       this.scene.add(mesh);
       this.marbleMeshes.push(mesh);
+
+      if (m.isHuman) {
+        this.selfMarbleIdx = idx;
+        const ringGeo = new THREE.TorusGeometry(MARBLE_RADIUS_M * 1.24, 0.045, 8, 28);
+        ringGeo.rotateX(Math.PI * 0.5);
+        const ringMat = new THREE.MeshStandardMaterial({
+          color: m.accentHex ?? '#FDE68A',
+          emissive: '#B47824',
+          emissiveIntensity: 0.35,
+          metalness: 0.78,
+          roughness: 0.22,
+        });
+        this.selfRingMesh = new THREE.Mesh(ringGeo, ringMat);
+        this.selfRingMesh.position.set(m.worldX, m.worldY - MARBLE_RADIUS_M * 0.35, m.worldZ);
+        this.scene.add(this.selfRingMesh);
+      }
 
       const shadow = new THREE.Mesh(shadowGeo, shadowMat);
       shadow.position.set(m.worldX, m.worldY - MARBLE_RADIUS_M + 0.06, m.worldZ);
@@ -624,6 +654,16 @@ export class MarbleRushRenderer {
       shadow.position.set(m.worldX, m.worldY - MARBLE_RADIUS_M - m.yOffset + 0.07, m.worldZ);
       shadow.scale.set(sScale, sScale, sScale);
       shadow.visible = m.splashTimer <= 0;
+
+      if (i === this.selfMarbleIdx && this.selfRingMesh) {
+        this.selfRingMesh.position.set(
+          m.worldX,
+          m.worldY - MARBLE_RADIUS_M * 0.35,
+          m.worldZ
+        );
+        this.selfRingMesh.rotation.y = elapsed * 2.1;
+        this.selfRingMesh.visible = m.splashTimer <= 0;
+      }
     }
 
     // Sync Spark Particle Pool cleanly
@@ -682,6 +722,31 @@ export class MarbleRushRenderer {
     }
 
     this.renderer.render(this.scene, this.camera);
+  }
+
+  public projectMarblesToScreen(
+    physics: MarbleRushPhysics,
+    width: number,
+    height: number
+  ): Array<{ id: string; x: number; y: number; visible: boolean }> {
+    if (this.disposed || width <= 0 || height <= 0) return [];
+    const vec = new THREE.Vector3();
+    return physics.marbles.map((m) => {
+      if (m.splashTimer > 0) {
+        return { id: m.id, x: -999, y: -999, visible: false };
+      }
+      vec.set(m.worldX, m.worldY + MARBLE_RADIUS_M * 1.85, m.worldZ);
+      vec.project(this.camera);
+      const visible = vec.z >= -1 && vec.z <= 1;
+      const x = (vec.x * 0.5 + 0.5) * width;
+      const y = (-vec.y * 0.5 + 0.5) * height;
+      return {
+        id: m.id,
+        x,
+        y,
+        visible: visible && x >= -40 && x <= width + 40 && y >= 24 && y <= height + 20,
+      };
+    });
   }
 
   public dispose(): void {

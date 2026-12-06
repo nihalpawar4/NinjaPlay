@@ -358,6 +358,9 @@ export class MonsoonLaneRenderer {
     engine.ghosts.forEach((g) => {
       if (g.y > camY + viewH + 100 || g.y < camY - 120) return;
       const supportY = engine.findSupportYBelow(g.x, g.y);
+      const displayLabel = g.teamName
+        ? `${g.name} • ${g.teamName === 'GOLD' ? 'G' : 'E'}${g.isTeammate ? ' ALLY' : ''}`
+        : g.name;
       if (g.spriteSrc) {
         this.drawCustomGhostCharacter(
           ctx,
@@ -366,8 +369,9 @@ export class MonsoonLaneRenderer {
           g.y,
           g.facing,
           0.76,
-          g.name,
-          supportY
+          displayLabel,
+          supportY,
+          g.colorHex
         );
       } else {
         this.drawHeroCharacter(
@@ -379,9 +383,11 @@ export class MonsoonLaneRenderer {
           1,
           1,
           0,
-          0.72,
-          g.name,
-          supportY
+          0.78,
+          displayLabel,
+          supportY,
+          g.colorHex,
+          false
         );
       }
     });
@@ -407,6 +413,11 @@ export class MonsoonLaneRenderer {
     const idleBreath = h.grounded && Math.abs(h.vx) <= 22 ? 1 + Math.sin(engine.elapsedSec * 3.4) * 0.018 : 1;
     const heroAlpha = h.invulnTimer > 0 ? 0.55 + Math.sin(engine.elapsedSec * 24) * 0.35 : 1;
     const supportY = engine.findSupportYBelow(h.x, h.y);
+    const selfLabel = engine.selfIdentity
+      ? engine.selfIdentity.teamName
+        ? `YOU • ${engine.selfIdentity.teamName === 'GOLD' ? 'GOLD' : 'EMERALD'}`
+        : 'YOU'
+      : undefined;
 
     this.drawHeroCharacter(
       ctx,
@@ -418,8 +429,10 @@ export class MonsoonLaneRenderer {
       h.scaleY * idleBreath,
       h.leanRad,
       heroAlpha,
-      undefined,
-      supportY
+      selfLabel,
+      supportY,
+      engine.selfIdentity?.colorHex,
+      Boolean(engine.selfIdentity)
     );
 
     // 12. Golden Sparks & Splash Droplets
@@ -865,7 +878,8 @@ export class MonsoonLaneRenderer {
     facing: 1 | -1,
     alpha: number,
     labelName: string,
-    supportY?: number
+    supportY?: number,
+    colorHex?: string
   ): void {
     const groundY = supportY ?? y;
     const heightAbove = Math.max(0, groundY - y);
@@ -876,6 +890,13 @@ export class MonsoonLaneRenderer {
     ctx.beginPath();
     ctx.ellipse(x, groundY + 1, 17 * shadowFactor, 4.8 * shadowFactor, 0, 0, Math.PI * 2);
     ctx.fill();
+    if (colorHex) {
+      ctx.strokeStyle = colorHex;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.ellipse(x, groundY + 1, 19 * shadowFactor, 5.5 * shadowFactor, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
 
     const sprite = this.customSprites.get(spriteSrc);
@@ -888,26 +909,36 @@ export class MonsoonLaneRenderer {
       const targetW = (sprite.w / Math.max(1, sprite.h)) * targetH;
       ctx.drawImage(sprite.canvas, -targetW * 0.5, -targetH, targetW, targetH);
     } else {
-      ctx.fillStyle = '#F59E0B';
+      ctx.fillStyle = colorHex ?? '#F59E0B';
       ctx.beginPath();
       ctx.arc(0, -26, 18, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
 
+    const borderColor = colorHex ?? 'rgba(251, 191, 36, 0.78)';
+    const dotSpace = colorHex ? 11 : 0;
     ctx.save();
     ctx.font = '700 10px sans-serif';
-    ctx.textAlign = 'center';
-    const tw = ctx.measureText(labelName).width + 12;
-    ctx.fillStyle = 'rgba(11, 17, 29, 0.88)';
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.78)';
-    ctx.lineWidth = 1;
+    ctx.textAlign = 'left';
+    const textW = ctx.measureText(labelName).width;
+    const tw = textW + 12 + dotSpace;
+    const leftX = x - tw * 0.5;
+    ctx.fillStyle = 'rgba(11, 17, 29, 0.90)';
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
-    ctx.roundRect(x - tw * 0.5, y - targetH - 22, tw, 16, 8);
+    ctx.roundRect(leftX, y - targetH - 22, tw, 16, 8);
     ctx.fill();
     ctx.stroke();
+    if (colorHex) {
+      ctx.fillStyle = colorHex;
+      ctx.beginPath();
+      ctx.arc(leftX + 8.5, y - targetH - 14, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.fillStyle = '#FEF3C7';
-    ctx.fillText(labelName, x, y - targetH - 11);
+    ctx.fillText(labelName, leftX + 6 + dotSpace, y - targetH - 10.5);
     ctx.restore();
   }
 
@@ -922,18 +953,27 @@ export class MonsoonLaneRenderer {
     leanRad: number,
     alpha: number,
     labelName?: string,
-    supportY?: number
+    supportY?: number,
+    colorHex?: string,
+    isSelfMarker?: boolean
   ): void {
     const groundY = supportY ?? y;
     const heightAbove = Math.max(0, groundY - y);
     const shadowFactor = Math.max(0.35, 1 - heightAbove / 220);
 
-    // Dynamic grounded elliptical contact shadow directly on the step beneath
+    // Dynamic grounded elliptical contact shadow + crisp multiplayer identity ring
     ctx.save();
     ctx.fillStyle = `rgba(6, 10, 16, ${0.46 * shadowFactor * alpha})`;
     ctx.beginPath();
     ctx.ellipse(x, groundY + 1, 20 * shadowFactor, 5.5 * shadowFactor, 0, 0, Math.PI * 2);
     ctx.fill();
+    if (colorHex) {
+      ctx.strokeStyle = colorHex;
+      ctx.lineWidth = isSelfMarker ? 2.1 : 1.6;
+      ctx.beginPath();
+      ctx.ellipse(x, groundY + 1, 22.5 * shadowFactor, 6.4 * shadowFactor, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
 
     const sprite = this.heroSprites.get(heroId) ?? Array.from(this.heroSprites.values())[0];
@@ -949,7 +989,7 @@ export class MonsoonLaneRenderer {
       const targetW = (sprite.w / Math.max(1, sprite.h)) * targetH;
       ctx.drawImage(sprite.canvas, -targetW * 0.5, -targetH, targetW, targetH);
     } else {
-      ctx.fillStyle = '#FACC15';
+      ctx.fillStyle = colorHex ?? '#FACC15';
       ctx.beginPath();
       ctx.roundRect(-14, -64, 28, 64, 12);
       ctx.fill();
@@ -957,19 +997,29 @@ export class MonsoonLaneRenderer {
     ctx.restore();
 
     if (labelName) {
+      const borderColor = isSelfMarker ? '#F6D365' : colorHex ?? 'rgba(251, 191, 36, 0.7)';
+      const dotSpace = colorHex ? 11 : 0;
       ctx.save();
-      ctx.font = '700 10px sans-serif';
-      ctx.textAlign = 'center';
-      const tw = ctx.measureText(labelName).width + 12;
-      ctx.fillStyle = 'rgba(11, 17, 29, 0.85)';
-      ctx.strokeStyle = 'rgba(251, 191, 36, 0.7)';
-      ctx.lineWidth = 1;
+      ctx.font = isSelfMarker ? '800 10px sans-serif' : '700 10px sans-serif';
+      ctx.textAlign = 'left';
+      const textW = ctx.measureText(labelName).width;
+      const tw = textW + 12 + dotSpace;
+      const leftX = x - tw * 0.5;
+      ctx.fillStyle = isSelfMarker ? 'rgba(24, 18, 8, 0.94)' : 'rgba(11, 17, 29, 0.88)';
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = isSelfMarker ? 1.6 : 1.2;
       ctx.beginPath();
-      ctx.roundRect(x - tw * 0.5, y - targetH - 22, tw, 16, 8);
+      ctx.roundRect(leftX, y - targetH - 22, tw, 16, 8);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = '#FEF3C7';
-      ctx.fillText(labelName, x, y - targetH - 11);
+      if (colorHex) {
+        ctx.fillStyle = colorHex;
+        ctx.beginPath();
+        ctx.arc(leftX + 8.5, y - targetH - 14, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = isSelfMarker ? '#FDE68A' : '#F8FAFC';
+      ctx.fillText(labelName, leftX + 6 + dotSpace, y - targetH - 10.5);
       ctx.restore();
     }
   }

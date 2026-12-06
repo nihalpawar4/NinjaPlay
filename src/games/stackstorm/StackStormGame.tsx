@@ -14,6 +14,7 @@ import {
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
@@ -105,6 +106,11 @@ interface TurnPlayer {
   avatarId: AvatarId;
   isHuman: boolean;
   isBot: boolean;
+  colorHex?: string;
+  accentHex?: string;
+  isSelf?: boolean;
+  isTeammate?: boolean;
+  teamName?: 'GOLD' | 'EMERALD' | null;
 }
 
 interface RoundOutcome {
@@ -159,46 +165,78 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
 
   // Room sync state (when playing via Friends Room)
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
-  const isRoomMatch = Boolean(liveRoom);
+  const isRoomMatch = Boolean(initialRoom?.code || liveRoom?.code);
+  const effectiveRivalMode = isRoomMatch ? null : rivalMode;
 
   const [mode, setMode] = useState<StackStormMode>(() => {
     if (initialRoom?.stackStormMatch?.mode) return initialRoom.stackStormMatch.mode;
     if (initialRoom?.gameMode) return initialRoom.gameMode;
-    if (rivalMode) return 'solo';
+    if (rivalMode && !initialRoom?.code) return 'solo';
     return initialRoom ? 'coop' : 'solo';
   });
 
   useEffect(() => {
-    if (rivalMode && !initialRoom) {
+    if (effectiveRivalMode && !isRoomMatch) {
       setMode('solo');
     }
-  }, [initialRoom, rivalMode]);
+  }, [isRoomMatch, effectiveRivalMode]);
 
   const [rivalHeightM, setRivalHeightM] = useState<number>(0);
   const rivalHeightRef = useRef<number>(0);
 
-  // Match roster
+  // Match roster: strictly real joined players in rooms (ZERO bots)
   const turnPlayers: TurnPlayer[] = useMemo(() => {
     if (isRoomMatch && liveRoom) {
-      const roomParticipants = asArray(liveRoom.stackStormMatch?.participants);
-      if (roomParticipants.length > 0) {
-        return roomParticipants.map((p) => ({
-          id: p.id,
-          name: p.name,
-          avatarId: p.avatarId,
-          isHuman: Boolean(p.isHuman),
-          isBot: Boolean(p.isBot),
-        }));
-      }
-      const fallbackPlayers = asArray(liveRoom.players);
-      if (fallbackPlayers.length > 0) {
-        return fallbackPlayers.map((p) => ({
-          id: p.id,
-          name: p.name,
-          avatarId: p.avatarId,
-          isHuman: !p.isBot,
-          isBot: Boolean(p.isBot),
-        }));
+      const roomMode = liveRoom.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
+      const sortedRoomPlayers = sortRoomPlayersDeterministically(asArray(liveRoom.players));
+      const roomParticipants = asArray(liveRoom.stackStormMatch?.participants).filter(
+        (p) => !p.isBot
+      );
+
+      const baseRoster =
+        sortedRoomPlayers.length > 0
+          ? sortedRoomPlayers.map((rp) => {
+              const pMatch = roomParticipants.find((pt) => pt.id === rp.id);
+              return {
+                id: rp.id,
+                name: pMatch?.name ?? rp.name,
+                avatarId: pMatch?.avatarId ?? rp.avatarId,
+                isHuman: true,
+                isBot: false,
+              };
+            })
+          : roomParticipants.map((p) => ({
+              id: p.id,
+              name: p.name,
+              avatarId: p.avatarId,
+              isHuman: true,
+              isBot: false,
+            }));
+
+      const identityRoster =
+        sortedRoomPlayers.length > 0
+          ? sortedRoomPlayers
+          : baseRoster.map((b) => ({
+              id: b.id,
+              name: b.name,
+              avatarId: b.avatarId,
+              level: 1,
+              isHost: false,
+              ready: true,
+            }));
+
+      if (baseRoster.length > 0) {
+        return baseRoster.map((p) => {
+          const idMeta = getPlayerIdentity(p.id, progress.playerId, identityRoster, roomMode);
+          return {
+            ...p,
+            colorHex: idMeta.colorHex,
+            accentHex: idMeta.accentHex,
+            isSelf: idMeta.isSelf,
+            isTeammate: idMeta.isTeammate,
+            teamName: idMeta.teamName,
+          };
+        });
       }
     }
 
@@ -260,6 +298,10 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   const settleTimerRef = useRef<number | null>(null);
   const botTimerRef = useRef<number | null>(null);
   const lastTelemetrySyncRef = useRef(0);
+  const liveRoomRef = useRef<GameRoom | null>(liveRoom);
+  liveRoomRef.current = liveRoom;
+  const lastScoreSyncRef = useRef(0);
+  const lastSyncedHeightRef = useRef(-1);
 
   aimXRef.current = aimXNorm;
   aimAngleRef.current = aimAngleDeg;
@@ -312,12 +354,12 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
 
       const matchId = isRoomMatch && liveRoom
         ? liveRoom.code
-        : rivalMode
-        ? `stack_${rivalMode.rivalId}_${runSeed}_${Date.now()}`
+        : effectiveRivalMode
+        ? `stack_${effectiveRivalMode.rivalId}_${runSeed}_${Date.now()}`
         : `stack_${level}_${runSeed}`;
 
       let effectiveWon = result.won;
-      if (rivalMode) {
+      if (effectiveRivalMode) {
         const beatRivalHeight = result.peakHeightM >= Math.max(0.8, rivalHeightRef.current - 0.05);
         effectiveWon = result.won ? beatRivalHeight || result.reason === 'goal' : false;
       }
@@ -331,7 +373,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         closeEffort: result.peakHeightM >= 2.0,
         metricValue: result.peakHeightM,
         trialContext,
-        rivalMode,
+        rivalMode: effectiveRivalMode,
       });
 
       const finalOutcome: RoundOutcome = {
@@ -370,7 +412,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           linesCompleted: Math.max(1, Math.round(result.peakHeightM)),
           bestHeightM: result.peakHeightM,
           matchId,
-          rivalId: rivalMode?.rivalId,
+          rivalId: effectiveRivalMode?.rivalId,
         });
       } else {
         sfx.playTowerCollapse();
@@ -398,7 +440,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           .catch(() => {});
       }
     },
-    [burstCenter, isRoomMatch, level, liveRoom, onProgressTick, onTrialComplete, onWinLevel, progress, rivalMode, runSeed, trialContext]
+    [burstCenter, effectiveRivalMode, isRoomMatch, level, liveRoom, onProgressTick, onTrialComplete, onWinLevel, progress, runSeed, trialContext]
   );
 
   // Initialize & run the Matter.js physics + DPR Canvas RAF simulation loop
@@ -412,8 +454,8 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     setAimAngleDeg(0);
     setIsSettlingDrop(false);
     setTelemetry(INITIAL_TELEMETRY);
-    rivalHeightRef.current = rivalMode ? 0.2 : 0;
-    setRivalHeightM(rivalMode ? 0.2 : 0);
+    rivalHeightRef.current = effectiveRivalMode ? 0.2 : 0;
+    setRivalHeightM(effectiveRivalMode ? 0.2 : 0);
     lastDropperIdRef.current = progress.playerId;
 
     const sim = new StackPhysicsSimulation(levelCfg, {
@@ -464,11 +506,11 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
 
       const t = sim.step(dt, !outcomeLockedRef.current && !pausedRef.current);
 
-      if (rivalMode && !outcomeLockedRef.current && !pausedRef.current) {
+      if (effectiveRivalMode && !outcomeLockedRef.current && !pausedRef.current) {
         const rivalCapM = Number(
-          Math.max(1.2, levelCfg.targetHeightM * (0.72 + rivalMode.skillFactor * 0.28)).toFixed(2)
+          Math.max(1.2, levelCfg.targetHeightM * (0.72 + effectiveRivalMode.skillFactor * 0.28)).toFixed(2)
         );
-        const climbRateMPerSec = 0.055 + rivalMode.skillFactor * 0.095;
+        const climbRateMPerSec = 0.055 + effectiveRivalMode.skillFactor * 0.095;
         rivalHeightRef.current = Math.min(
           rivalCapM,
           rivalHeightRef.current + (climbRateMPerSec * dt) / 1000
@@ -505,8 +547,22 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       if (now - lastTelemetrySyncRef.current > 50) {
         lastTelemetrySyncRef.current = now;
         setTelemetry(t);
-        if (rivalMode) {
+        if (effectiveRivalMode) {
           setRivalHeightM(Number(rivalHeightRef.current.toFixed(1)));
+        }
+        const curRoom = liveRoomRef.current;
+        if (
+          isRoomMatchRef.current &&
+          curRoom?.code &&
+          !outcomeLockedRef.current &&
+          now - lastScoreSyncRef.current > 240 &&
+          Math.abs(t.currentHeightM - lastSyncedHeightRef.current) >= 0.04
+        ) {
+          lastScoreSyncRef.current = now;
+          lastSyncedHeightRef.current = t.currentHeightM;
+          backend
+            .updateStackHeightScore(curRoom.code, progress.playerId, t.currentHeightM)
+            .catch(() => {});
         }
       }
 
@@ -664,13 +720,12 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     ]
   );
 
-  // Handle solo challenger turn seamlessly in Co-op / Versus / Rooms
+  // Handle solo challenger turn seamlessly in Co-op / Versus (disabled inside multiplayer rooms)
   useEffect(() => {
+    if (isRoomMatch) return;
     if (outcome || isSettlingDrop || showHowToPlay) return;
     if (pieceIndex >= levelCfg.pieceSequence.length) return;
     if (!activePlayer || !activePlayer.isBot) return;
-    // In a live multiplayer room, only the host executes challenger drops to prevent duplicates
-    if (isRoomMatch && liveRoom && liveRoom.hostId !== progress.playerId) return;
 
     const pieceId = levelCfg.pieceSequence[pieceIndex];
     const delayMs = 780 + Math.round(Math.random() * 350);
@@ -875,7 +930,40 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   };
 
   // Left vertical height ruler calculations
-  const maxGaugeM = Math.max(levelCfg.targetHeightM + 0.5, telemetry.currentHeightM + 0.3, 2.6);
+  const roomScores = asRecord(liveRoom?.stackStormMatch?.scores);
+  const roomPlayerHeights = isRoomMatch
+    ? turnPlayers.map((tp) => {
+        const rawH =
+          tp.id === progress.playerId
+            ? telemetry.currentHeightM
+            : Number(roomScores[tp.id] ?? 0);
+        return {
+          ...tp,
+          heightM: Number.isFinite(rawH) ? Math.max(0, rawH) : 0,
+        };
+      })
+    : [];
+  const highestRemoteFriendM = roomPlayerHeights
+    .filter((p) => p.id !== progress.playerId)
+    .reduce((acc, p) => Math.max(acc, p.heightM), 0);
+  const isTeamMatch = isRoomMatch && liveRoom?.roomFormat === 'team_2v2';
+  const teamGoldTotalM = isTeamMatch
+    ? roomPlayerHeights
+        .filter((p) => p.teamName === 'GOLD')
+        .reduce((acc, p) => acc + p.heightM, 0)
+    : 0;
+  const teamEmeraldTotalM = isTeamMatch
+    ? roomPlayerHeights
+        .filter((p) => p.teamName === 'EMERALD')
+        .reduce((acc, p) => acc + p.heightM, 0)
+    : 0;
+
+  const maxGaugeM = Math.max(
+    levelCfg.targetHeightM + 0.5,
+    telemetry.currentHeightM + 0.3,
+    highestRemoteFriendM + 0.3,
+    2.6
+  );
   const currentPct = Math.max(4, Math.min(96, (telemetry.currentHeightM / maxGaugeM) * 100));
   const goalPct = Math.max(10, Math.min(92, (levelCfg.targetHeightM / maxGaugeM) * 100));
   const goalMet = telemetry.currentHeightM >= levelCfg.targetHeightM;
@@ -922,22 +1010,44 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
             return (
               <div key={tp.id} className="relative flex flex-col items-center">
                 <div
-                  className={`w-10 h-10 rounded-xl p-[2px] transition-all duration-200 ${
+                  className={`w-10 h-10 rounded-xl p-[2px] border transition-all duration-200 ${
                     isActive
-                      ? 'bg-gradient-to-b from-[#FEF08A] via-[#F59E0B] to-[#B45309] shadow-[0_0_16px_rgba(250,204,21,0.7)] scale-105'
-                      : 'bg-gradient-to-b from-amber-600/80 to-stone-900 border border-amber-300/30 opacity-85 scale-95'
+                      ? 'bg-[#1D160B] scale-105'
+                      : 'bg-stone-900 opacity-90 scale-95'
                   }`}
+                  style={{
+                    borderColor: tp.colorHex ?? (isActive ? '#F59E0B' : 'rgba(217, 119, 6, 0.45)'),
+                    borderWidth: isActive ? 2 : 1.5,
+                  }}
                 >
                   <div className="w-full h-full rounded-[9px] overflow-hidden bg-slate-900">
                     <AvatarSvg avatarId={tp.avatarId} />
                   </div>
                 </div>
-                {isActive && (
-                  <div className="absolute -bottom-2.5 px-1.5 py-[1px] rounded bg-gradient-to-r from-[#F59E0B] via-[#FDE047] to-[#D97706] border border-[#FFF3B0] shadow-md">
-                    <span className="block font-display text-[8px] font-black uppercase tracking-wider text-[#2A1503] whitespace-nowrap">
+                {tp.colorHex && (
+                  <span
+                    className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full border border-[#0B111E]"
+                    style={{ backgroundColor: tp.colorHex }}
+                  />
+                )}
+                {isActive ? (
+                  <div
+                    className="absolute -bottom-2.5 px-1.5 py-[1px] rounded border border-[#FFF3B0] shadow-md"
+                    style={{ backgroundColor: tp.colorHex ?? '#F59E0B' }}
+                  >
+                    <span className="block font-display text-[8px] font-black uppercase tracking-wider text-[#17120A] whitespace-nowrap">
                       {isHumanTurnBadge ? 'YOUR TURN' : tp.name}
                     </span>
                   </div>
+                ) : (
+                  tp.isSelf &&
+                  isRoomMatch && (
+                    <div className="absolute -bottom-2 px-1 py-[0.5px] rounded bg-[#D4AF37] border border-[#FFF3B0]">
+                      <span className="block font-display text-[7px] font-black uppercase tracking-wider text-[#17120A]">
+                        YOU
+                      </span>
+                    </div>
+                  )
                 )}
               </div>
             );
@@ -948,15 +1058,15 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       {/* Level Badge + Solo/Versus Mode Switcher + Piece Queue Pill */}
       <div data-hud-control="true" className="relative z-20 flex items-center justify-between px-3 pt-1">
         {/* Mode Switcher when not locked in Friend Room OR Rival Benchmark Pill */}
-        {rivalMode && !isRoomMatch ? (
+        {effectiveRivalMode && !isRoomMatch ? (
           <div className="hud-panel px-2.5 py-1 rounded-full border border-[#DAB36C]/55 flex items-center gap-1.5">
             <img
-              src={rivalMode.portrait}
-              alt={rivalMode.name}
+              src={effectiveRivalMode.portrait}
+              alt={effectiveRivalMode.name}
               className="w-4 h-4 rounded-full object-contain bg-[#111827]"
             />
             <span className="font-display font-black text-[11px] tracking-wider text-[#FDE68A] tabular-nums">
-              {rivalMode.name.toUpperCase()} &bull; {rivalHeightM.toFixed(1)}m
+              {effectiveRivalMode.name.toUpperCase()} &bull; {rivalHeightM.toFixed(1)}m
             </span>
           </div>
         ) : !isRoomMatch ? (
@@ -1040,6 +1150,53 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         </div>
       </div>
 
+      {/* Compact Multiplayer Live Height Bar (Real Players Only + Team Gold vs Emerald totals) */}
+      {isRoomMatch && roomPlayerHeights.length > 0 && (
+        <div
+          data-hud-control="true"
+          className="relative z-20 flex flex-wrap items-center justify-center gap-1.5 px-3 pt-1.5"
+        >
+          {roomPlayerHeights.map((rp) => (
+            <div
+              key={`bar_${rp.id}`}
+              className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                rp.isSelf
+                  ? 'bg-[#1D160B] border-[#F6D365]/65 text-[#FEF3C7]'
+                  : 'bg-[#0B111E]/88 border-slate-700/80 text-slate-200'
+              }`}
+            >
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
+              />
+              <span className="truncate max-w-[70px] uppercase tracking-wider">{rp.name}</span>
+              {rp.isSelf && (
+                <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight">
+                  YOU
+                </span>
+              )}
+              {rp.teamName && (
+                <span
+                  className={`text-[8px] font-black uppercase ${
+                    rp.teamName === 'GOLD' ? 'text-amber-300' : 'text-emerald-300'
+                  }`}
+                >
+                  {rp.teamName}
+                </span>
+              )}
+              <span className="text-amber-200 tabular-nums">{rp.heightM.toFixed(1)}m</span>
+            </div>
+          ))}
+          {isTeamMatch && (
+            <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#0B111E]/92 border border-amber-300/35 text-[10px] font-black tabular-nums">
+              <span className="text-amber-300">GOLD {teamGoldTotalM.toFixed(1)}m</span>
+              <span className="text-slate-500">VS</span>
+              <span className="text-emerald-300">EMERALD {teamEmeraldTotalM.toFixed(1)}m</span>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Stabilizing Progress Callout Banner */}
       {telemetry.stabilizingProgress > 0 && !outcome && (
         <div className="pointer-events-none absolute top-[112px] left-1/2 -translate-x-1/2 z-30">
@@ -1074,6 +1231,41 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
             : {})}
           className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
         />
+
+        {/* Horizontal Dotted Live Height-Marker Lines Across Playfield (Remote Room Friends) */}
+        {isRoomMatch &&
+          roomPlayerHeights
+            .filter((rp) => !rp.isSelf && rp.heightM > 0.05)
+            .map((rp) => {
+              const markerPct = Math.max(4, Math.min(94, (rp.heightM / maxGaugeM) * 100));
+              return (
+                <div
+                  key={`line_${rp.id}`}
+                  className="pointer-events-none absolute left-10 right-2 z-10 flex items-center transition-all duration-150"
+                  style={{ bottom: `${markerPct}%`, transform: 'translateY(50%)' }}
+                >
+                  <div
+                    className="flex-1 border-t-2 border-dotted opacity-85"
+                    style={{ borderColor: rp.colorHex ?? '#FBBF24' }}
+                  />
+                  <div
+                    className="ml-1.5 px-2 py-0.5 rounded-full bg-[#0B111E]/92 border flex items-center gap-1 whitespace-nowrap"
+                    style={{ borderColor: rp.colorHex ?? '#FBBF24' }}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
+                    />
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-100">
+                      {rp.name}
+                    </span>
+                    <span className="text-[10px] font-extrabold tabular-nums text-amber-200">
+                      {rp.heightM.toFixed(1)}m
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
 
         {/* Left Ornate Vertical Height Ruler (matching screenshot gauge) */}
         <div className="pointer-events-none absolute left-2.5 sm:left-4 top-5 bottom-6 w-12 flex items-center z-20">
@@ -1303,10 +1495,10 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                 : trialContext.mode === 'bounty'
                 ? 'STAKE LOST'
                 : 'STAGE FAILED'
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
                 ? 'VICTORY!'
-                : `${rivalMode.name.toUpperCase()} WON!`
+                : `${effectiveRivalMode.name.toUpperCase()} WON!`
               : outcome.won
               ? outcome.reason === 'survived'
                 ? 'RIVAL TOPPLED!'
@@ -1322,10 +1514,10 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                   ? `Defeated ${trialContext.rivalName} • ${trialContext.targetDesc}`
                   : `Missed ${trialContext.targetDesc} • Stake forfeited`
                 : `Gauntlet Stage ${trialContext.stageIndex}/5 • Peak ${outcome.peakHeightM.toFixed(1)}m`
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
-                ? `DEFEATED ${rivalMode.name.toUpperCase()}!`
-                : `${rivalMode.name} stood taller (${rivalHeightM.toFixed(1)}m) • Rematch!`
+                ? `DEFEATED ${effectiveRivalMode.name.toUpperCase()}!`
+                : `${effectiveRivalMode.name} stood taller (${rivalHeightM.toFixed(1)}m) • Rematch!`
               : outcome.won
               ? `Stack Storm • Level ${level} Cleared`
               : `Peak Height ${outcome.peakHeightM.toFixed(1)}m / Goal ${levelCfg.targetHeightM.toFixed(1)}m`
@@ -1337,8 +1529,8 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           statSublabel={
             trialContext
               ? trialContext.targetDesc
-              : rivalMode
-              ? `${rivalMode.name}: ${rivalHeightM.toFixed(1)}m`
+              : effectiveRivalMode
+              ? `${effectiveRivalMode.name}: ${rivalHeightM.toFixed(1)}m`
               : `Goal ${levelCfg.targetHeightM.toFixed(1)}m`
           }
           gameId="stackstorm"
@@ -1349,7 +1541,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
                 ? 'CLAIM GAUNTLET VAULT'
                 : 'BACK TO TRIALS'
-              : rivalMode
+              : effectiveRivalMode
               ? 'REMATCH'
               : outcome.won
               ? `NEXT LEVEL (LV. ${level + 1})`
@@ -1358,7 +1550,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           onPrimaryAction={() => {
             if (trialContext) {
               onExit();
-            } else if (rivalMode) {
+            } else if (effectiveRivalMode) {
               handleRetry();
             } else if (outcome.won) {
               onSelectNextLevel(level + 1);
@@ -1368,17 +1560,17 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
             }
           }}
           secondaryActionLabel={
-            rivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
+            effectiveRivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
           }
           onSecondaryAction={
-            rivalMode
+            effectiveRivalMode
               ? () => (onSwitchRival ? onSwitchRival() : onExit())
               : !trialContext && outcome.won
               ? handleRetry
               : undefined
           }
           onExitHome={onExit}
-          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : rivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
+          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />
       )}
 

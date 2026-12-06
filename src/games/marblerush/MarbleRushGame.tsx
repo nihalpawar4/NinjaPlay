@@ -9,6 +9,7 @@ import { AvatarId, GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
@@ -25,6 +26,17 @@ import {
   useGameTouchControls,
 } from '../../hooks/useGameTouchControls';
 
+interface HudStandingSlot {
+  id: string;
+  label: string;
+  colorHex: string;
+  teamName: 'GOLD' | 'EMERALD' | null;
+  isSelf: boolean;
+  isTeammate: boolean;
+  rank: number;
+  lap: number;
+}
+
 interface HudSnapshot {
   rank: number;
   totalRacers: number;
@@ -35,6 +47,7 @@ interface HudSnapshot {
   boostActive: boolean;
   progressPct: number;
   bonusGems: number;
+  standings: HudStandingSlot[];
 }
 
 interface MarbleOutcome {
@@ -103,7 +116,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 }) => {
   const { progress: ctxProgress, updateProgress } = useGameContext();
   const activeProgress = ctxProgress ?? propProgress;
-  const isRoomMatch = Boolean(initialRoom?.marbleRushMatch);
+  const isRoomMatch = Boolean(initialRoom?.code);
+  const effectiveRivalMode = isRoomMatch ? null : rivalMode;
   const [controlMode] = useControlModePreference();
 
   const levelCfg = useMemo(() => getMarbleRushLevel(level), [level]);
@@ -143,7 +157,9 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     boostActive: false,
     progressPct: 0,
     bonusGems: 0,
+    standings: [],
   });
+  const labelDomRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   // Steer & boost input state refs (full-screen delta touch + classic pad + desktop keys)
   const pressedKeysRef = useRef<Set<string>>(new Set());
@@ -191,8 +207,34 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     setActiveSteerUI(clamped < -0.18 ? -1 : clamped > 0.18 ? 1 : 0);
   }, []);
 
-  // Build consistent marble roster (Head-to-Head vs Rival, Live Room, or 4-marble Solo)
+  // Build consistent marble roster (Strictly real players in Room, VS Rival, or 4-marble Solo)
   const roster = useMemo(() => {
+    const resolvedRoomPlayers = sortRoomPlayersDeterministically(initialRoom?.players);
+
+    if (isRoomMatch && resolvedRoomPlayers.length > 0) {
+      const mode = initialRoom?.roomFormat === 'team_2v2' ? 'team' : 'ffa';
+      return resolvedRoomPlayers.map((rp) => {
+        const identity = getPlayerIdentity(
+          rp.id,
+          activeProgress.playerId,
+          resolvedRoomPlayers,
+          mode
+        );
+        return {
+          id: rp.id,
+          name: identity.label,
+          avatarId: rp.avatarId,
+          isHuman: rp.id === activeProgress.playerId,
+          isBot: false,
+          colorIdx: identity.slotIndex % 4,
+          colorHex: identity.colorHex,
+          accentHex: identity.accentHex,
+          isTeammate: identity.isTeammate,
+          teamName: identity.teamName,
+        };
+      });
+    }
+
     const list: Array<{
       id: string;
       name: string;
@@ -200,6 +242,10 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       isHuman: boolean;
       isBot: boolean;
       colorIdx: number;
+      colorHex?: string;
+      accentHex?: string;
+      isTeammate?: boolean;
+      teamName?: 'GOLD' | 'EMERALD' | null;
       aiSkill?: number;
     }> = [
       {
@@ -209,37 +255,25 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
         isHuman: true,
         isBot: false,
         colorIdx: 0,
+        colorHex: '#E6495C',
+        accentHex: '#FDA4AF',
       },
     ];
 
-    const initialRoomPlayers = asArray(initialRoom?.players);
-    if (rivalMode && initialRoomPlayers.length === 0) {
-      const rivalMeta = getRivalMeta(rivalMode.rivalId);
+    if (effectiveRivalMode) {
+      const rivalMeta = getRivalMeta(effectiveRivalMode.rivalId);
       list.push({
-        id: `rival_${rivalMode.rivalId}`,
-        name: rivalMode.name,
+        id: `rival_${effectiveRivalMode.rivalId}`,
+        name: effectiveRivalMode.name,
         avatarId: rivalMeta.avatarId,
         isHuman: false,
         isBot: true,
         colorIdx: 1,
-        aiSkill: rivalMode.skillFactor,
+        colorHex: '#2B8AE2',
+        accentHex: '#93C5FD',
+        aiSkill: effectiveRivalMode.skillFactor,
       });
       return list;
-    }
-
-    if (initialRoomPlayers.length > 0) {
-      for (const rp of initialRoomPlayers) {
-        if (rp.id === activeProgress.playerId) continue;
-        if (list.length >= 4) break;
-        list.push({
-          id: rp.id,
-          name: rp.name,
-          avatarId: rp.avatarId,
-          isHuman: false,
-          isBot: Boolean(rp.isBot),
-          colorIdx: list.length,
-        });
-      }
     }
 
     for (const challenger of SOLO_CHALLENGERS) {
@@ -257,11 +291,13 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
     return list;
   }, [
+    activeProgress.avatarId,
     activeProgress.playerId,
     activeProgress.playerName,
-    activeProgress.avatarId,
+    effectiveRivalMode,
     initialRoom?.players,
-    rivalMode,
+    initialRoom?.roomFormat,
+    isRoomMatch,
   ]);
 
   // Multiplayer room packet subscription
@@ -294,7 +330,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       );
 
       // Win condition: 1st place in Rival Duel, Team 2v2 point victory, or 1st / top-2 intro levels
-      let won = rivalMode
+      let won = effectiveRivalMode
         ? place === 1
         : place === 1 || (level <= 3 && place <= 2);
 
@@ -334,13 +370,13 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
         elapsedSec,
         metricValue: elapsedSec,
         trialContext,
-        rivalMode,
+        rivalMode: effectiveRivalMode,
       });
 
       const matchId = liveRoomRef.current?.code
         ? `marble_${liveRoomRef.current.code}_${runSeedRef.current}`
-        : rivalMode
-        ? `marble_${rivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
+        : effectiveRivalMode
+        ? `marble_${effectiveRivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
         : `marble_${level}_${runSeedRef.current}`;
 
       setOutcome({
@@ -380,7 +416,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
           linesCompleted: place,
           bestTimeSec: elapsedSec,
           matchId,
-          rivalId: rivalMode?.rivalId,
+          rivalId: effectiveRivalMode?.rivalId,
         });
       } else {
         sfx.lose();
@@ -412,7 +448,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       onProgressTick,
       onTrialComplete,
       onWinLevel,
-      rivalMode,
+      effectiveRivalMode,
       trialContext,
     ]
   );
@@ -512,6 +548,16 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       boostActive: false,
       progressPct: 0,
       bonusGems: 0,
+      standings: physics.marbles.map((m, idx) => ({
+        id: m.id,
+        label: m.name,
+        colorHex: m.colorHex ?? '#E6495C',
+        teamName: m.teamName ?? null,
+        isSelf: m.isHuman,
+        isTeammate: Boolean(m.isTeammate),
+        rank: idx + 1,
+        lap: 1,
+      })),
     });
 
     let rafId = 0;
@@ -529,10 +575,27 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
       renderer.render(physics, totalRenderSec, pausedRef.current ? 0.001 : rawDt);
 
+      // Project 3D marble coordinates smoothly onto 2D floating nameplates
+      const cRect = canvas.getBoundingClientRect();
+      if (cRect.width > 0 && cRect.height > 0) {
+        const projected = renderer.projectMarblesToScreen(physics, cRect.width, cRect.height);
+        for (const p of projected) {
+          const el = labelDomRefs.current[p.id];
+          if (!el) continue;
+          if (!p.visible) {
+            el.style.opacity = '0';
+          } else {
+            el.style.opacity = '1';
+            el.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(-50%, -100%)`;
+          }
+        }
+      }
+
       if (now - lastHudSyncRef.current > 65) {
         lastHudSyncRef.current = now;
         const human = physics.getHumanMarble();
         const raceLength = Math.max(1, physics.sampler.totalLength * levelCfg.laps);
+        const sorted = physics.getSortedStandings();
         setHud({
           rank: physics.getHumanRank(),
           totalRacers: physics.marbles.length,
@@ -546,6 +609,16 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
             Math.max(0, Math.round((Math.max(0, human.totalS) / raceLength) * 100))
           ),
           bonusGems: physics.humanBonusGemsEarned,
+          standings: sorted.map((m, idx) => ({
+            id: m.id,
+            label: m.name,
+            colorHex: m.colorHex ?? '#E6495C',
+            teamName: m.teamName ?? null,
+            isSelf: m.isHuman,
+            isTeammate: Boolean(m.isTeammate),
+            rank: idx + 1,
+            lap: Math.min(levelCfg.laps, m.lap),
+          })),
         });
       }
 
@@ -753,6 +826,47 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
       {/* FULL-BLEED 60 FPS TRUE-3D WEBGL MARBLE RACING CANVAS */}
       <canvas ref={canvasRef} className="relative z-10 w-full h-full block touch-none" />
+
+      {/* 3D Projected Floating Nameplates Over Live Marbles */}
+      <div className="pointer-events-none absolute inset-0 z-[15] overflow-hidden">
+        {roster.map((p) => (
+          <div
+            key={p.id}
+            ref={(el) => {
+              labelDomRefs.current[p.id] = el;
+            }}
+            style={{ opacity: 0, left: 0, top: 0 }}
+            className="absolute will-change-transform transition-opacity duration-75"
+          >
+            {p.isHuman ? (
+              <div className="flex flex-col items-center">
+                <div className="px-2 py-0.5 rounded-full bg-gradient-to-b from-[#FDE68A] to-[#C89436] border border-[#FFFBEB]/85 shadow-[0_3px_10px_rgba(0,0,0,0.65)]">
+                  <span className="block font-display font-black text-[10px] leading-none tracking-wider text-[#1F1304] uppercase">
+                    YOU
+                  </span>
+                </div>
+                <div className="w-0 h-0 border-l-[4px] border-r-[4px] border-t-[5px] border-l-transparent border-r-transparent border-t-[#C89436]" />
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0B1019]/90 border border-white/20 shadow-[0_3px_10px_rgba(0,0,0,0.65)] whitespace-nowrap">
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: p.colorHex ?? '#2B8AE2' }}
+                />
+                <span className="font-sans font-bold text-[10px] leading-none text-white max-w-[74px] truncate">
+                  {p.name}
+                </span>
+                {p.isTeammate && (
+                  <span className="px-1 py-[1px] rounded bg-emerald-500/25 text-[8px] font-black text-emerald-200 leading-none">
+                    ALLY
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
       {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
 
       {/* FLOATING DARK-FROSTED GOLD-RIMMED TOP HUD */}
@@ -789,8 +903,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                   ? trialContext.mode === 'gauntlet'
                     ? `G${trialContext.stageIndex}/5 • Lv. ${levelCfg.level}`
                     : `DUEL • Lv. ${levelCfg.level}`
-                  : rivalMode
-                  ? `VS ${rivalMode.name.toUpperCase()} • Lv. ${levelCfg.level}`
+                  : effectiveRivalMode
+                  ? `VS ${effectiveRivalMode.name.toUpperCase()} • Lv. ${levelCfg.level}`
                   : isRoomMatch
                   ? `R${liveRoom?.code} • Lv. ${levelCfg.level}`
                   : `Lv. ${levelCfg.level}`}
@@ -868,6 +982,54 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                 {hud.boostActive ? 'BOOSTING' : boostReady ? 'BOOST READY' : `BOOST ${boostPct}%`}
               </span>
             </div>
+          </div>
+        )}
+
+        {/* Multiplayer Compact Live Race Roster Strip */}
+        {isRoomMatch && (
+          <div className="flex items-center justify-center gap-1 flex-wrap">
+            {(hud.standings.length > 0
+              ? hud.standings
+              : roster.map((r, i) => ({
+                  id: r.id,
+                  label: r.name,
+                  colorHex: r.colorHex ?? '#E6495C',
+                  teamName: r.teamName ?? null,
+                  isSelf: r.isHuman,
+                  isTeammate: Boolean(r.isTeammate),
+                  rank: i + 1,
+                  lap: 1,
+                }))
+            ).map((s) => (
+              <div
+                key={s.id}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border text-[9.5px] font-bold backdrop-blur-sm ${
+                  s.isSelf
+                    ? 'bg-[#211A0D]/90 border-[#DAB36C]/70 text-[#FDE68A]'
+                    : 'bg-slate-950/80 border-white/15 text-slate-200'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: s.colorHex }}
+                />
+                <span className="truncate max-w-[66px]">
+                  {s.isSelf ? `YOU • ${s.label}` : s.label}
+                </span>
+                {s.teamName && (
+                  <span
+                    className={`text-[8px] font-black ${
+                      s.teamName === 'GOLD' ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {s.teamName}
+                  </span>
+                )}
+                <span className="text-[9px] text-amber-200/80 tabular-nums">
+                  {formatOrdinalRank(s.rank)} L{s.lap}
+                </span>
+              </div>
+            ))}
           </div>
         )}
       </header>
@@ -1027,10 +1189,10 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                 : trialContext.mode === 'bounty'
                 ? 'STAKE LOST'
                 : 'STAGE FAILED'
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
                 ? 'VICTORY!'
-                : `${rivalMode.name.toUpperCase()} WON!`
+                : `${effectiveRivalMode.name.toUpperCase()} WON!`
               : outcome.won
               ? 'VICTORY!'
               : `${formatOrdinalRank(outcome.place)} PLACE`
@@ -1042,10 +1204,10 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                   ? `Defeated ${trialContext.rivalName} • ${trialContext.targetDesc}`
                   : `Missed ${trialContext.targetDesc} • Stake forfeited`
                 : `Gauntlet Stage ${trialContext.stageIndex}/5 • ${formatOrdinalRank(outcome.place)} in ${formatClock(outcome.elapsedSec)}`
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
-                ? `DEFEATED ${rivalMode.name.toUpperCase()}!`
-                : `${rivalMode.name} crossed first • Rematch!`
+                ? `DEFEATED ${effectiveRivalMode.name.toUpperCase()}!`
+                : `${effectiveRivalMode.name} crossed first • Rematch!`
               : outcome.won
               ? `Marble Rush • Level ${level} Cleared`
               : `Finished ${formatOrdinalRank(outcome.place)} of ${outcome.totalRacers} • Keep Rolling`
@@ -1057,8 +1219,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
           statSublabel={
             trialContext
               ? trialContext.targetDesc
-              : rivalMode
-              ? `Duel vs ${rivalMode.name}`
+              : effectiveRivalMode
+              ? `Duel vs ${effectiveRivalMode.name}`
               : outcome.bonusGems > 0
               ? `+${outcome.bonusGems} Track Gems`
               : `Par ${formatClock(Math.max(22, Math.round((levelCfg.trackLengthM * levelCfg.laps) / 25.5)))}`
@@ -1071,7 +1233,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
                 ? 'CLAIM GAUNTLET VAULT'
                 : 'BACK TO TRIALS'
-              : rivalMode
+              : effectiveRivalMode
               ? 'REMATCH'
               : outcome.won
               ? `NEXT LEVEL (LV. ${level + 1})`
@@ -1080,7 +1242,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
           onPrimaryAction={() => {
             if (trialContext) {
               onExit();
-            } else if (rivalMode) {
+            } else if (effectiveRivalMode) {
               handleRetry();
             } else if (outcome.won) {
               onSelectNextLevel(level + 1);
@@ -1090,17 +1252,17 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
             }
           }}
           secondaryActionLabel={
-            rivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
+            effectiveRivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
           }
           onSecondaryAction={
-            rivalMode
+            effectiveRivalMode
               ? () => (onSwitchRival ? onSwitchRival() : onExit())
               : !trialContext && outcome.won
               ? handleRetry
               : undefined
           }
           onExitHome={onExit}
-          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : rivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
+          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />
       )}
 

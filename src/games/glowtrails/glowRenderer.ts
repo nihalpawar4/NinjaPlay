@@ -1,5 +1,5 @@
 import { GlowTrailsLevel } from '../../types/game';
-import { GlowSpirit, GlowTrailsEngine, SPIRIT_PALETTES } from './glowEngine';
+import { GlowSpirit, GlowTrailsEngine, SPIRIT_PALETTES, resolveSpiritPalette } from './glowEngine';
 
 export interface ArenaViewport {
   cssW: number;
@@ -367,7 +367,7 @@ export class GlowTrailsRenderer {
 
     for (const spirit of engine.spirits) {
       if (spirit.territoryCells === 0) continue;
-      const palette = SPIRIT_PALETTES[spirit.colorIdx];
+      const palette = resolveSpiritPalette(spirit);
 
       // A. Build smooth merged silhouette mask on shapeMaskCache
       maskCtx.save();
@@ -584,6 +584,14 @@ export class GlowTrailsRenderer {
       this.drawWingedSpirit(ctx, spirit, engine.simTimeSec, spirit.slotId === leaderSlotId, cellMin);
     }
 
+    // Crisp floating YOU / Nickname nameplates directly above spirits in multiplayer
+    if (engine.isRoomMode) {
+      for (const spirit of engine.spirits) {
+        if (!spirit.alive) continue;
+        this.drawSpiritNameplate(ctx, spirit);
+      }
+    }
+
     ctx.restore();
 
     // 7. Mossy Emerald-Rune Pillars overlapping above trails & floor
@@ -758,7 +766,7 @@ export class GlowTrailsRenderer {
     const pts = spirit.trailSamples;
     if (pts.length === 0) return;
 
-    const palette = SPIRIT_PALETTES[spirit.colorIdx];
+    const palette = resolveSpiritPalette(spirit);
     const headX = arenaX + spirit.x * cellW;
     const headY = arenaY + spirit.y * cellH;
 
@@ -819,7 +827,7 @@ export class GlowTrailsRenderer {
     const { arenaX, arenaY, cellW, cellH } = this.viewport;
     const cx = arenaX + spirit.x * cellW;
     const cy = arenaY + spirit.y * cellH;
-    const palette = SPIRIT_PALETTES[spirit.colorIdx];
+    const palette = resolveSpiritPalette(spirit);
     const size = Math.max(7.2, cellMin * 2.2);
 
     const invulnAlpha =
@@ -828,6 +836,52 @@ export class GlowTrailsRenderer {
     ctx.save();
     ctx.globalAlpha = invulnAlpha;
     this.renderEnergyPhoenixBody(ctx, cx, cy, spirit.angle, size, simTimeSec, spirit, palette, isLeader);
+    ctx.restore();
+  }
+
+  private drawSpiritNameplate(ctx: CanvasRenderingContext2D, spirit: GlowSpirit): void {
+    const { arenaX, arenaY, cellW, cellH } = this.viewport;
+    const cx = arenaX + spirit.x * cellW;
+    const cy = arenaY + spirit.y * cellH - 18;
+    const pal = resolveSpiritPalette(spirit);
+
+    ctx.save();
+    ctx.font = '800 10px "Plus Jakarta Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    if (spirit.isHuman) {
+      const w = 34;
+      ctx.fillStyle = '#E5B85B';
+      ctx.strokeStyle = 'rgba(255, 251, 235, 0.9)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(cx - w * 0.5, cy - 8, w, 15, 7.5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#1B1103';
+      ctx.fillText('YOU', cx, cy);
+    } else {
+      const label = spirit.teamName ? `${spirit.name} • ${spirit.teamName[0]}` : spirit.name;
+      const textW = ctx.measureText(label).width;
+      const w = Math.max(44, textW + 18);
+      ctx.fillStyle = 'rgba(10, 15, 25, 0.88)';
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(cx - w * 0.5, cy - 8, w, 15, 7.5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pal.core;
+      ctx.beginPath();
+      ctx.arc(cx - w * 0.5 + 7, cy - 0.5, 3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#F8FAFC';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, cx - w * 0.5 + 13, cy);
+    }
     ctx.restore();
   }
 

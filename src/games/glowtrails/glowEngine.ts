@@ -16,6 +16,23 @@ export interface SpiritPalette {
   trailHead: string;
 }
 
+export function resolveSpiritPalette(
+  spirit: Pick<GlowSpirit, 'colorIdx' | 'colorHex' | 'accentHex'>
+): SpiritPalette {
+  const base = SPIRIT_PALETTES[spirit.colorIdx % SPIRIT_PALETTES.length];
+  if (!spirit.colorHex) return base;
+  const accent = spirit.accentHex ?? base.edgeBright;
+  return {
+    slotId: base.slotId,
+    label: base.label,
+    core: spirit.colorHex,
+    glow: accent,
+    territoryTint: spirit.colorHex,
+    edgeBright: accent,
+    trailHead: '#FFFBEB',
+  };
+}
+
 export const SPIRIT_PALETTES: SpiritPalette[] = [
   {
     slotId: 1,
@@ -107,7 +124,7 @@ export interface GlowCaptureRegionFlash {
 }
 
 export interface GlowSpirit {
-  slotId: number; // 1..5
+  slotId: number; // 1..6
   id: string;
   name: string;
   avatarId: AvatarId;
@@ -115,6 +132,10 @@ export interface GlowSpirit {
   isBot: boolean;
   isRemoteHuman: boolean;
   colorIdx: number;
+  colorHex?: string;
+  accentHex?: string;
+  isTeammate?: boolean;
+  teamName?: 'GOLD' | 'EMERALD' | null;
   x: number;
   y: number;
   angle: number;
@@ -194,7 +215,7 @@ export class GlowTrailsEngine {
   private bfsQueue: Int32Array;
   private rng: () => number;
   private callbacks: GlowEngineCallbacks;
-  private isRoomMode: boolean;
+  public readonly isRoomMode: boolean;
   private botSkillFactor: number;
 
   constructor(
@@ -207,6 +228,10 @@ export class GlowTrailsEngine {
       isHuman: boolean;
       isBot: boolean;
       colorIdx: number;
+      colorHex?: string;
+      accentHex?: string;
+      isTeammate?: boolean;
+      teamName?: 'GOLD' | 'EMERALD' | null;
     }>,
     callbacks: GlowEngineCallbacks = {},
     botSkillOverride?: number
@@ -270,7 +295,7 @@ export class GlowTrailsEngine {
           })),
         ];
 
-    roster.slice(0, 5).forEach((entry, idx) => {
+    roster.slice(0, 6).forEach((entry, idx) => {
       const slotId = idx + 1;
       const anchor = SPAWN_ANCHORS[idx % SPAWN_ANCHORS.length];
       const spirit: GlowSpirit = {
@@ -282,6 +307,10 @@ export class GlowTrailsEngine {
         isBot: entry.isBot,
         isRemoteHuman: entry.isHuman && entry.id !== humanPlayer.id,
         colorIdx: entry.colorIdx % SPIRIT_PALETTES.length,
+        colorHex: entry.colorHex,
+        accentHex: entry.accentHex,
+        isTeammate: entry.isTeammate,
+        teamName: entry.teamName,
         x: anchor.x,
         y: anchor.y,
         angle: anchor.angle,
@@ -335,7 +364,7 @@ export class GlowTrailsEngine {
     spirit.dashTimer = DASH_DURATION;
     spirit.dashCooldown = this.level.dashCooldownSec ?? DASH_COOLDOWN;
     this.callbacks.onDash?.(spirit.slotId);
-    const palette = SPIRIT_PALETTES[spirit.colorIdx];
+    const palette = resolveSpiritPalette(spirit);
     this.spawnBurstSparks(spirit.x, spirit.y, palette.glow, 12);
   }
 
@@ -583,7 +612,7 @@ export class GlowTrailsEngine {
         }
         // Continuously emit subtle drifting gold & spirit ember sparks along active trail
         if (this.rng() > (spirit.dashTimer > 0 ? 0.14 : 0.42)) {
-          const palette = SPIRIT_PALETTES[spirit.colorIdx];
+          const palette = resolveSpiritPalette(spirit);
           const samplePick =
             samples.length > 2 && this.rng() > 0.55
               ? samples[Math.floor(this.rng() * samples.length)]
@@ -750,7 +779,7 @@ export class GlowTrailsEngine {
     const addedPct = Number(((newlyCaptured / this.totalPlayableCells) * 100).toFixed(1));
     const fx = enclosedCount > 0 ? enclosedSumX / enclosedCount : spirit.x;
     const fy = enclosedCount > 0 ? enclosedSumY / enclosedCount : spirit.y;
-    const palette = SPIRIT_PALETTES[spirit.colorIdx];
+    const palette = resolveSpiritPalette(spirit);
 
     if (addedPct >= 0.4) {
       this.pulses.push({
@@ -802,7 +831,7 @@ export class GlowTrailsEngine {
   }
 
   private handleSpiritEliminated(victim: GlowSpirit, killer: GlowSpirit | null): void {
-    const palette = SPIRIT_PALETTES[victim.colorIdx];
+    const palette = resolveSpiritPalette(victim);
     this.spawnBurstSparks(victim.x, victim.y, palette.glow, 24);
     victim.alive = false;
     victim.dashTimer = 0;

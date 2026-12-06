@@ -32,6 +32,10 @@ export interface MarbleEntity {
   name: string;
   avatarId: AvatarId;
   colorIdx: number;
+  colorHex?: string;
+  accentHex?: string;
+  isTeammate?: boolean;
+  teamName?: 'GOLD' | 'EMERALD' | null;
   isHuman: boolean;
   isBot: boolean;
   totalS: number;
@@ -168,6 +172,10 @@ export class MarbleRushPhysics {
       isHuman: boolean;
       isBot: boolean;
       colorIdx: number;
+      colorHex?: string;
+      accentHex?: string;
+      isTeammate?: boolean;
+      teamName?: 'GOLD' | 'EMERALD' | null;
       aiSkill?: number;
     }>,
     callbacks: MarblePhysicsCallbacks
@@ -176,16 +184,18 @@ export class MarbleRushPhysics {
     this.sampler = new MarbleTrackSampler(level);
     this.callbacks = callbacks;
 
-    // Grid formation at start arch (2x2 clean stagger)
+    // Grid formation at start arch (clean stagger up to 6 lanes)
     const startOffsets = [
       { s: -1.8, d: -0.32 },
       { s: -1.8, d: 0.32 },
       { s: -4.2, d: -0.32 },
       { s: -4.2, d: 0.32 },
+      { s: -6.6, d: -0.32 },
+      { s: -6.6, d: 0.32 },
     ];
 
-    roster.slice(0, 4).forEach((p, idx) => {
-      const grid = startOffsets[idx % 4];
+    roster.slice(0, 6).forEach((p, idx) => {
+      const grid = startOffsets[idx % startOffsets.length];
       const startTotalS = grid.s;
       const wrappedS = this.sampler.wrapS(startTotalS);
       const wp = this.sampler.toWorldPoint(wrappedS, grid.d, MARBLE_RADIUS_M);
@@ -195,6 +205,10 @@ export class MarbleRushPhysics {
         name: p.name,
         avatarId: p.avatarId,
         colorIdx: p.colorIdx,
+        colorHex: p.colorHex,
+        accentHex: p.accentHex,
+        isTeammate: p.isTeammate,
+        teamName: p.teamName,
         isHuman: p.isHuman,
         isBot: p.isBot,
         totalS: startTotalS,

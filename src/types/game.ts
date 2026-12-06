@@ -737,7 +737,9 @@ export interface BingoMatchState {
   winners?: string[];
   winnerId: string | null;
   lastCalledBy?: string;
+  lastCalledByUid?: string;
   lastCalledNumber?: number;
+  calledNumberColors?: Record<string, string>;
 }
 
 export interface GameRoom {

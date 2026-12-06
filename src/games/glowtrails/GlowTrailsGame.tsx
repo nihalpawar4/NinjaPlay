@@ -2,13 +2,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { GameComponentProps } from '../registry';
 import { getRivalMeta } from '../../data/rivals';
 import { resolveMatchOutcomeMeta } from '../../engine/trialsEngine';
-import { SOLO_CHALLENGERS, getGlowTrailsLevel } from '../../engine/levelEngine';
-import { GlowTrailsEngine, SPIRIT_PALETTES } from './glowEngine';
+import { getGlowTrailsLevel } from '../../engine/levelEngine';
+import { GlowTrailsEngine, SPIRIT_PALETTES, resolveSpiritPalette } from './glowEngine';
 import { GlowTrailsRenderer } from './glowRenderer';
 import { AvatarId, GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
@@ -34,11 +35,14 @@ interface HudSnapshot {
   dashActive: boolean;
   leaderSlots: Array<{
     slotId: number;
+    id: string;
     name: string;
     label: string;
     pct: number;
     core: string;
     glow: string;
+    isSelf: boolean;
+    teamName: 'GOLD' | 'EMERALD' | null;
   }>;
 }
 
@@ -103,7 +107,8 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   const { burst, burstCenter } = useParticleBurst();
 
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
-  const isRoomMatch = Boolean(liveRoom);
+  const isRoomMatch = Boolean(liveRoom?.code || initialRoom?.code);
+  const effectiveRivalMode = isRoomMatch ? null : rivalMode;
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<GlowOutcome | null>(null);
@@ -152,10 +157,10 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   }>({ active: false, pointerId: -1, originX: 0, originY: 0 });
   const pressedKeysRef = useRef<Set<string>>(new Set());
 
-  // Build participant roster when running inside Live Room OR Vs Rival Duel
+  // Build participant roster when running inside Live Room (Strictly real players, ZERO bots!) OR Vs Rival Duel
   const roomParticipants = useMemo(() => {
-    if (rivalMode && !liveRoom) {
-      const rivalMeta = getRivalMeta(rivalMode.rivalId);
+    if (effectiveRivalMode && !isRoomMatch) {
+      const rivalMeta = getRivalMeta(effectiveRivalMode.rivalId);
       return [
         {
           id: progress.playerId,
@@ -164,47 +169,47 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           isHuman: true,
           isBot: false,
           colorIdx: 0,
+          colorHex: '#E6495C',
+          accentHex: '#FDA4AF',
+          isTeammate: false,
+          teamName: null as 'GOLD' | 'EMERALD' | null,
         },
         {
-          id: `rival_${rivalMode.rivalId}`,
-          name: rivalMode.name,
+          id: `rival_${effectiveRivalMode.rivalId}`,
+          name: effectiveRivalMode.name,
           avatarId: rivalMeta.avatarId,
           isHuman: false,
           isBot: true,
           colorIdx: 1,
+          colorHex: '#2B8AE2',
+          accentHex: '#93C5FD',
+          isTeammate: false,
+          teamName: null as 'GOLD' | 'EMERALD' | null,
         },
       ];
     }
-    if (!liveRoom) return undefined;
-    const matchParticipants = asArray(liveRoom.glowTrailsMatch?.participants);
-    if (matchParticipants.length > 0) {
-      return matchParticipants;
-    }
-    const base = asArray(liveRoom.players).map((p, idx) => ({
-      id: p.id,
-      name: p.name,
-      avatarId: p.avatarId,
-      isHuman: !p.isBot,
-      isBot: Boolean(p.isBot),
-      colorIdx: idx % SPIRIT_PALETTES.length,
-    }));
-    // Fill up to 4 spirits cleanly for lively courtyard arena
-    const usedIds = new Set(base.map((b) => b.id));
-    let bi = 0;
-    while (base.length < 4 && bi < SOLO_CHALLENGERS.length) {
-      const challenger = SOLO_CHALLENGERS[bi++];
-      if (usedIds.has(challenger.id)) continue;
-      base.push({
-        id: challenger.id,
-        name: challenger.name,
-        avatarId: challenger.avatarId,
-        isHuman: false,
-        isBot: true,
-        colorIdx: base.length % SPIRIT_PALETTES.length,
-      });
-    }
-    return base;
-  }, [liveRoom, progress.avatarId, progress.playerId, progress.playerName, rivalMode]);
+    if (!isRoomMatch || !liveRoom) return undefined;
+
+    const ordered = sortRoomPlayersDeterministically(liveRoom.players);
+    if (ordered.length === 0) return undefined;
+
+    const mode = liveRoom.roomFormat === 'team_2v2' ? 'team' : 'ffa';
+    return ordered.map((p) => {
+      const identity = getPlayerIdentity(p.id, progress.playerId, ordered, mode);
+      return {
+        id: p.id,
+        name: identity.label,
+        avatarId: p.avatarId,
+        isHuman: true,
+        isBot: false,
+        colorIdx: identity.slotIndex % SPIRIT_PALETTES.length,
+        colorHex: identity.colorHex,
+        accentHex: identity.accentHex,
+        isTeammate: identity.isTeammate,
+        teamName: identity.teamName,
+      };
+    });
+  }, [isRoomMatch, liveRoom, progress.avatarId, progress.playerId, progress.playerName, rivalMode]);
 
   // Publish live courtyard presence
   useEffect(() => {
@@ -271,13 +276,13 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         closeEffort: peakPct >= 15,
         metricValue: peakPct,
         trialContext,
-        rivalMode,
+        rivalMode: effectiveRivalMode,
       });
 
       const matchId = liveRoomRef.current?.code
         ? `${liveRoomRef.current.code}_${runSeedRef.current}`
-        : rivalMode
-        ? `glow_${rivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
+        : effectiveRivalMode
+        ? `glow_${effectiveRivalMode.rivalId}_${runSeedRef.current}_${Date.now()}`
         : `glow_${level}_${runSeedRef.current}`;
 
       setOutcome({
@@ -315,7 +320,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           linesCompleted: Math.max(1, eng.totalEliminations + 1),
           bestTerritoryPct: peakPct,
           matchId,
-          rivalId: rivalMode?.rivalId,
+          rivalId: effectiveRivalMode?.rivalId,
         });
       } else {
         sfx.lose();
@@ -338,7 +343,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           .catch(() => {});
       }
     },
-    [burstCenter, level, onProgressTick, onTrialComplete, onWinLevel, progress, rivalMode, trialContext]
+    [burstCenter, effectiveRivalMode, level, onProgressTick, onTrialComplete, onWinLevel, progress, trialContext]
   );
 
   // Main 60 FPS Courtyard Game Loop
@@ -387,7 +392,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           if (slotId === mySlot) sfx.reward();
         },
       },
-      rivalMode?.skillFactor
+      effectiveRivalMode?.skillFactor
     );
 
     const ren = new GlowTrailsRenderer(levelCfg, eng.gridW, eng.gridH);
@@ -446,7 +451,9 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         const human = eng.getHumanSpirit();
         const sorted = [...eng.spirits].sort((a, b) => b.territoryPct - a.territoryPct);
         const topRival = sorted.find((s) => !s.isHuman) ?? sorted[0];
-        const hudSpirits = [human, ...(topRival && topRival.slotId !== human.slotId ? [topRival] : [])];
+        const hudSpirits = eng.isRoomMode
+          ? sorted
+          : [human, ...(topRival && topRival.slotId !== human.slotId ? [topRival] : [])];
         setHud({
           remainingSec: Math.ceil(eng.remainingSec),
           livesRemaining: eng.livesRemaining,
@@ -455,14 +462,17 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           dashCooldown: human.dashCooldown,
           dashActive: human.dashTimer > 0,
           leaderSlots: hudSpirits.map((s) => {
-            const pal = SPIRIT_PALETTES[s.colorIdx];
+            const pal = resolveSpiritPalette(s);
             return {
               slotId: s.slotId,
-              name: pal.label,
-              label: `${pal.label} ${Math.round(s.territoryPct)}%`,
+              id: s.id,
+              name: eng.isRoomMode ? (s.isHuman ? `YOU • ${s.name}` : s.name) : pal.label,
+              label: `${eng.isRoomMode ? s.name : pal.label} ${Math.round(s.territoryPct)}%`,
               pct: s.territoryPct,
               core: pal.core,
               glow: pal.glow,
+              isSelf: s.isHuman,
+              teamName: s.teamName ?? null,
             };
           }),
         });
@@ -643,7 +653,30 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   const dashCooldownPct = Math.max(0, Math.min(1, 1 - hud.dashCooldown / 4.2));
   const targetRatioPct = Math.min(100, (hud.humanPct / Math.max(1, levelCfg.targetPercent)) * 100);
 
-  const leadingTwo = hud.leaderSlots.slice(0, 2);
+  const displayedLeaderSlots = useMemo(() => {
+    if (hud.leaderSlots.length > 0) return hud.leaderSlots;
+    if (!isRoomMatch || !roomParticipants) return [];
+    return roomParticipants.map((p) => {
+      const pal = resolveSpiritPalette({
+        colorIdx: p.colorIdx,
+        colorHex: p.colorHex,
+        accentHex: p.accentHex,
+      });
+      return {
+        id: p.id,
+        name: p.name,
+        label: `${p.name} 2%`,
+        pct: 2,
+        core: pal.core,
+        glow: pal.glow,
+        isSelf: p.id === progress.playerId,
+        isTeammate: p.isTeammate,
+        teamName: p.teamName,
+      };
+    });
+  }, [hud.leaderSlots, isRoomMatch, progress.playerId, roomParticipants]);
+
+  const leadingTwo = displayedLeaderSlots.slice(0, 2);
   const leftSlot = leadingTwo[0] ?? {
     label: `Coral ${Math.round(hud.humanPct)}%`,
     pct: hud.humanPct,
@@ -805,6 +838,43 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
             />
           </div>
         </div>
+
+        {/* Live Multiplayer Real-Player Territory Scoreboard */}
+        {isRoomMatch && displayedLeaderSlots.length > 0 && (
+          <div className="mt-1 flex items-center justify-center gap-1 flex-wrap">
+            {displayedLeaderSlots.map((slot) => (
+              <div
+                key={slot.id}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 border text-[9.5px] font-bold backdrop-blur-sm ${
+                  slot.isSelf
+                    ? 'bg-[#211A0D]/90 border-[#DAB36C]/70 text-[#FDE68A]'
+                    : 'bg-slate-950/80 border-white/15 text-slate-200'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: slot.core }}
+                />
+                <span className="truncate max-w-[74px]">{slot.name}</span>
+                {slot.isSelf && (
+                  <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight">
+                    YOU
+                  </span>
+                )}
+                {slot.teamName && (
+                  <span
+                    className={`text-[8px] font-black ${
+                      slot.teamName === 'GOLD' ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {slot.teamName}
+                  </span>
+                )}
+                <span className="tabular-nums text-white/90">{Math.round(slot.pct)}%</span>
+              </div>
+            ))}
+          </div>
+        )}
       </header>
 
       <LevelTwistBanner
@@ -914,10 +984,10 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
                 : trialContext.mode === 'bounty'
                 ? 'STAKE LOST'
                 : 'STAGE FAILED'
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
                 ? 'VICTORY!'
-                : `${rivalMode.name.toUpperCase()} WON!`
+                : `${effectiveRivalMode.name.toUpperCase()} WON!`
               : outcome.won
               ? outcome.reason === 'eliminated_rivals'
                 ? 'COURTYARD CLEARED!'
@@ -933,10 +1003,10 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
                   ? `Defeated ${trialContext.rivalName} • ${trialContext.targetDesc}`
                   : `Missed ${trialContext.targetDesc} • Stake forfeited`
                 : `Gauntlet Stage ${trialContext.stageIndex}/5 • Territory ${outcome.bestPct.toFixed(1)}%`
-              : rivalMode
+              : effectiveRivalMode
               ? outcome.won
-                ? `DEFEATED ${rivalMode.name.toUpperCase()}!`
-                : `${rivalMode.name} claimed this duel • Rematch!`
+                ? `DEFEATED ${effectiveRivalMode.name.toUpperCase()}!`
+                : `${effectiveRivalMode.name} claimed this duel • Rematch!`
               : outcome.won
               ? `Glow Trails • Level ${level} Cleared`
               : `Peak Territory ${outcome.bestPct.toFixed(1)}% / Goal ${levelCfg.targetPercent}%`
@@ -948,8 +1018,8 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           statSublabel={
             trialContext
               ? trialContext.targetDesc
-              : rivalMode
-              ? `Duel vs ${rivalMode.name}`
+              : effectiveRivalMode
+              ? `Duel vs ${effectiveRivalMode.name}`
               : `Goal ${levelCfg.targetPercent}%`
           }
           gameId="glowtrails"
@@ -960,7 +1030,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
                 ? 'CLAIM GAUNTLET VAULT'
                 : 'BACK TO TRIALS'
-              : rivalMode
+              : effectiveRivalMode
               ? 'REMATCH'
               : outcome.won
               ? `NEXT LEVEL (LV. ${level + 1})`
@@ -969,7 +1039,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           onPrimaryAction={() => {
             if (trialContext) {
               onExit();
-            } else if (rivalMode) {
+            } else if (effectiveRivalMode) {
               handleRetry();
             } else if (outcome.won) {
               onSelectNextLevel(level + 1);
@@ -979,17 +1049,17 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
             }
           }}
           secondaryActionLabel={
-            rivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
+            effectiveRivalMode ? 'SWITCH RIVAL' : !trialContext && outcome.won ? 'REPLAY' : undefined
           }
           onSecondaryAction={
-            rivalMode
+            effectiveRivalMode
               ? () => (onSwitchRival ? onSwitchRival() : onExit())
               : !trialContext && outcome.won
               ? handleRetry
               : undefined
           }
           onExitHome={onExit}
-          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : rivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
+          exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />
       )}
 

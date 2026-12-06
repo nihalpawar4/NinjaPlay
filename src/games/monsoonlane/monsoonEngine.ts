@@ -101,6 +101,10 @@ export interface MonsoonGhostRival {
   heroId: HeroId;
   avatarId: AvatarId;
   spriteSrc?: string;
+  colorHex?: string;
+  accentHex?: string;
+  isTeammate?: boolean;
+  teamName?: 'GOLD' | 'EMERALD' | null;
   x: number;
   y: number;
   targetX: number;
@@ -201,6 +205,13 @@ export class MonsoonLaneEngine {
   public victory = false;
   public ended = false;
   public endReason: 'all_kites' | 'time_up' | 'no_lives' | 'rival_won' | null = null;
+  public isRoomMode = false;
+  public selfIdentity: {
+    colorHex: string;
+    accentHex: string;
+    label: string;
+    teamName?: 'GOLD' | 'EMERALD' | null;
+  } | null = null;
 
   private winCinematicTimer = -1;
   private accumulator = 0;
@@ -213,6 +224,7 @@ export class MonsoonLaneEngine {
   private rivalConfig: RivalModeConfig | null = null;
   private rivalProgress = 0;
   private rivalPath: Array<{ x: number; y: number }> = [];
+  private allowedRoomPlayerIds: Set<string> | null = null;
 
   constructor(
     level: MonsoonLaneLevel,
@@ -460,9 +472,84 @@ export class MonsoonLaneEngine {
     };
   }
 
+  /**
+   * Registers the exact deterministic room participants so ONLY real joined
+   * friends appear with distinct assigned colors/teams (zero filler/rival bots).
+   */
+  public setRoomRoster(
+    participants: Array<{
+      playerId: string;
+      name: string;
+      heroId: HeroId;
+      avatarId: AvatarId;
+      colorHex: string;
+      accentHex: string;
+      isTeammate?: boolean;
+      teamName?: 'GOLD' | 'EMERALD' | null;
+    }>,
+    selfId: string,
+    selfMeta?: {
+      colorHex: string;
+      accentHex: string;
+      label: string;
+      teamName?: 'GOLD' | 'EMERALD' | null;
+    } | null
+  ): void {
+    this.isRoomMode = true;
+    this.rivalConfig = null;
+    this.rivalPath = [];
+    this.selfIdentity = selfMeta ?? null;
+    this.allowedRoomPlayerIds = new Set(participants.map((p) => p.playerId));
+
+    for (const existingId of Array.from(this.ghosts.keys())) {
+      if (existingId === selfId || !this.allowedRoomPlayerIds.has(existingId)) {
+        this.ghosts.delete(existingId);
+      }
+    }
+
+    let remoteSlot = 0;
+    for (const p of participants) {
+      if (p.playerId === selfId) continue;
+      remoteSlot += 1;
+      const offsetSign = remoteSlot % 2 === 1 ? 1 : -1;
+      const laneOffset = offsetSign * (20 + Math.ceil(remoteSlot / 2) * 14);
+      const spawnX = clamp(this.level.spawnX + laneOffset, 28, this.level.courseWidth - 28);
+      const existing = this.ghosts.get(p.playerId);
+      if (existing) {
+        existing.name = p.name;
+        existing.heroId = p.heroId;
+        existing.avatarId = p.avatarId;
+        existing.colorHex = p.colorHex;
+        existing.accentHex = p.accentHex;
+        existing.isTeammate = p.isTeammate;
+        existing.teamName = p.teamName ?? null;
+      } else {
+        this.ghosts.set(p.playerId, {
+          playerId: p.playerId,
+          name: p.name,
+          heroId: p.heroId,
+          avatarId: p.avatarId,
+          colorHex: p.colorHex,
+          accentHex: p.accentHex,
+          isTeammate: p.isTeammate,
+          teamName: p.teamName ?? null,
+          x: spawnX,
+          y: this.level.spawnY,
+          targetX: spawnX,
+          targetY: this.level.spawnY,
+          facing: 1,
+          kitesRescued: 0,
+          progressPct: 0,
+          finished: false,
+        });
+      }
+    }
+  }
+
   public applyRemotePackets(packets: Record<string, MonsoonPlayerPacket>, selfId: string): void {
     for (const [pid, pkt] of Object.entries(packets)) {
       if (pid === selfId) continue;
+      if (this.allowedRoomPlayerIds && !this.allowedRoomPlayerIds.has(pid)) continue;
       const existing = this.ghosts.get(pid);
       if (existing) {
         existing.targetX = pkt.x;

@@ -16,6 +16,7 @@ import { GAMES_CATALOG } from '../games/registry';
 import { backend } from '../services/backend';
 import { isPlayerLiveOnline } from '../services/presenceService';
 import { asArray } from '../utils/rtdbSafe';
+import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../utils/playerIdentity';
 import { sfx } from '../utils/sfx';
 
 export const RoomLobby: React.FC<{
@@ -431,7 +432,7 @@ export const RoomLobby: React.FC<{
                   COURTYARD SYNC
                 </span>
                 <span className="text-[10px] font-semibold text-slate-300">
-                  Auto-fills up to 4 Spirits &bull; 15Hz Live Sync
+                  Real Players Only &bull; 15Hz Live Sync
                 </span>
               </div>
             )}
@@ -444,58 +445,82 @@ export const RoomLobby: React.FC<{
                 NINJAS IN LOBBY
               </span>
               <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-xs font-extrabold text-emerald-300 tabular-nums">
-                {readyCount} / 5 Ready
+                {readyCount} / {Math.max(2, asArray(room.players).length)} Ready
               </span>
             </div>
 
             <div className="space-y-2 flex-1">
-              {room.players.map((p) => {
-                const isTeamMatch = room.roomFormat === 'team_2v2';
-                const pTeam = p.team ?? 'gold';
-                const canToggleTeam = isTeamMatch && (isHost || p.id === progress.playerId);
-                return (
-                  <div
-                    key={p.id}
-                    className="rounded-2xl bg-slate-900/85 border border-slate-700/80 px-3 py-2 flex items-center justify-between gap-2"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="w-10 h-10 rounded-full border-2 border-amber-300/75 overflow-hidden shrink-0">
-                        <AvatarSvg avatarId={p.avatarId} />
+              {(() => {
+                const sortedLobbyPlayers = sortRoomPlayersDeterministically(room.players);
+                const lobbyMode = room.roomFormat === 'team_2v2' ? 'team' : 'ffa';
+                return sortedLobbyPlayers.map((p) => {
+                  const isTeamMatch = room.roomFormat === 'team_2v2';
+                  const pTeam = p.team ?? 'gold';
+                  const canToggleTeam = isTeamMatch && (isHost || p.id === progress.playerId);
+                  const identity = getPlayerIdentity(
+                    p.id,
+                    progress.playerId,
+                    sortedLobbyPlayers,
+                    lobbyMode
+                  );
+                  return (
+                    <div
+                      key={p.id}
+                      className="rounded-2xl bg-slate-900/85 border border-slate-700/80 px-3 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className="w-10 h-10 rounded-full border-2 overflow-hidden shrink-0"
+                          style={{ borderColor: identity.colorHex }}
+                        >
+                          <AvatarSvg avatarId={p.avatarId} />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/40"
+                              style={{ backgroundColor: identity.colorHex }}
+                            />
+                            <span className="font-sans font-bold text-sm text-white truncate">
+                              {identity.label}
+                            </span>
+                            {identity.isSelf && (
+                              <span className="px-1.5 py-0.5 rounded bg-[#DAB36C]/25 border border-[#DAB36C]/60 text-[9px] font-black tracking-wider text-[#FDE68A]">
+                                YOU
+                              </span>
+                            )}
+                            {p.isHost && <CrownIcon className="w-4 h-4 shrink-0" />}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-slate-400">Level {p.level}</span>
+                            {isTeamMatch && (
+                              <button
+                                type="button"
+                                disabled={!canToggleTeam}
+                                onClick={() => handleSwitchTeam(p.id)}
+                                className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-wider uppercase border ${
+                                  pTeam === 'gold'
+                                    ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
+                                    : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
+                                }`}
+                              >
+                                {pTeam === 'gold' ? 'TEAM GOLD' : 'TEAM EMERALD'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-sans font-bold text-sm text-white truncate">{p.name}</span>
-                          {p.isHost && <CrownIcon className="w-4 h-4 shrink-0" />}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-slate-400">Level {p.level}</span>
-                          {isTeamMatch && (
-                            <button
-                              type="button"
-                              disabled={!canToggleTeam}
-                              onClick={() => handleSwitchTeam(p.id)}
-                              className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-wider uppercase border ${
-                                pTeam === 'gold'
-                                  ? 'bg-amber-500/20 border-amber-400/60 text-amber-200'
-                                  : 'bg-emerald-500/20 border-emerald-400/60 text-emerald-200'
-                              }`}
-                            >
-                              {pTeam === 'gold' ? 'TEAM GOLD' : 'TEAM EMERALD'}
-                            </button>
-                          )}
-                        </div>
+                      <div className="shrink-0">
+                        {p.ready ? (
+                          <CheckCircleIcon className="w-6 h-6" />
+                        ) : (
+                          <span className="text-xs font-bold text-slate-400">WAITING</span>
+                        )}
                       </div>
                     </div>
-                    <div className="shrink-0">
-                      {p.ready ? (
-                        <CheckCircleIcon className="w-6 h-6" />
-                      ) : (
-                        <span className="text-xs font-bold text-slate-400">WAITING</span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+                  );
+                });
+              })()}
             </div>
 
             {/* Invite Live Online Friends from /presence */}
