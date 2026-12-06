@@ -28,9 +28,12 @@ import {
   normalizeGlowTrailsMatch,
   normalizeMarbleRushMatch,
   normalizeMonsoonLaneMatch,
+  normalizeRematchState,
   normalizeStackStormMatch,
 } from '../utils/rtdbSafe';
+import { GAMES_CATALOG } from '../games/registry';
 import {
+  ActiveMatchRecovery,
   AuthGateStatus,
   AvatarId,
   GameId,
@@ -42,6 +45,7 @@ import {
   RoomFormat,
   RoomInvite,
   RoomParticipant,
+  RoomRematchState,
   RoomTeamId,
   StackStormMode,
 } from '../types/game';
@@ -811,6 +815,10 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
         isBot: Boolean(item.isBot),
         team,
         joinedAt: typeof item.joinedAt === 'number' ? item.joinedAt : undefined,
+        connected: item.connected !== false,
+        isBotControlled: Boolean(item.isBotControlled),
+        leftAt: typeof item.leftAt === 'number' ? item.leftAt : undefined,
+        rejoinedAt: typeof item.rejoinedAt === 'number' ? item.rejoinedAt : undefined,
       });
     });
   } else if (rawPlayers && typeof rawPlayers === 'object') {
@@ -836,6 +844,10 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
         isBot: Boolean(item.isBot),
         team,
         joinedAt: typeof item.joinedAt === 'number' ? item.joinedAt : undefined,
+        connected: item.connected !== false,
+        isBotControlled: Boolean(item.isBotControlled),
+        leftAt: typeof item.leftAt === 'number' ? item.leftAt : undefined,
+        rejoinedAt: typeof item.rejoinedAt === 'number' ? item.rejoinedAt : undefined,
       });
     });
     list.sort((a, b) => {
@@ -855,6 +867,7 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
   const normalizedGlow = normalizeGlowTrailsMatch(r.glowTrailsMatch);
   const normalizedMonsoon = normalizeMonsoonLaneMatch(r.monsoonLaneMatch);
   const normalizedMarble = normalizeMarbleRushMatch(r.marbleRushMatch);
+  const normalizedRematch = normalizeRematchState(r.rematch);
 
   const normalized: GameRoom = {
     code,
@@ -867,6 +880,8 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
     level: Number(r.level ?? 1),
     status: (r.status as GameRoom['status']) ?? 'waiting',
     players: list,
+    rematch: normalizedRematch,
+    matchRound: Math.max(1, Number(r.matchRound ?? 1) || 1),
     ...(normalizedMatch ? { matchState: normalizedMatch } : {}),
     ...(normalizedStack ? { stackStormMatch: normalizedStack } : {}),
     ...(normalizedGlow ? { glowTrailsMatch: normalizedGlow } : {}),
@@ -899,6 +914,10 @@ export function toRtdbRoomPayload(room: GameRoom): Record<string, unknown> {
       isHost: uid === room.hostId,
       team: isTeam ? p.team ?? 'gold' : 'none',
       joinedAt: p.joinedAt ?? serverTimestamp(),
+      connected: p.connected !== false,
+      isBotControlled: Boolean(p.isBotControlled),
+      ...(typeof p.leftAt === 'number' ? { leftAt: p.leftAt } : {}),
+      ...(typeof p.rejoinedAt === 'number' ? { rejoinedAt: p.rejoinedAt } : {}),
     };
   });
 
@@ -913,6 +932,8 @@ export function toRtdbRoomPayload(room: GameRoom): Record<string, unknown> {
     status: room.status,
     level: Math.max(1, Number(room.level || 1)),
     players: playersMap,
+    rematch: room.rematch ? sanitizeForRtdb(room.rematch) : null,
+    matchRound: Math.max(1, Number(room.matchRound ?? 1) || 1),
     ...(room.matchState ? { matchState: room.matchState } : {}),
     ...(room.stackStormMatch ? { stackStormMatch: room.stackStormMatch } : {}),
     ...(room.glowTrailsMatch ? { glowTrailsMatch: room.glowTrailsMatch } : {}),
@@ -960,6 +981,8 @@ export async function createRoomInRtdb(params: {
       isHost: true,
       team: mode === 'team' ? 'gold' : undefined,
       joinedAt: Date.now(),
+      connected: true,
+      isBotControlled: false,
     };
 
     const resolvedGameMode =
@@ -978,6 +1001,8 @@ export async function createRoomInRtdb(params: {
       level: Math.max(1, Number(level || 1)),
       status: 'waiting',
       players: [hostPlayer],
+      rematch: null,
+      matchRound: 1,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -1014,7 +1039,7 @@ export async function joinRoomInRtdb(params: {
     if (!snap.exists()) return null;
 
     const room = normalizeRoomFromRtdb(snap.val());
-    if (!room || room.status === 'finished') return null;
+    if (!room || room.status === 'finished' || room.status === 'abandoned') return null;
 
     const existingPlayer = room.players.find((p) => p.id === user.uid);
     const isTeam = room.roomFormat === 'team_2v2' || room.mode === 'team';
@@ -1024,6 +1049,7 @@ export async function joinRoomInRtdb(params: {
       ? existingPlayer?.team ?? (goldCount <= emeraldCount ? 'gold' : 'emerald')
       : undefined;
 
+    const isPlaying = room.status === 'playing';
     const playerPayload = sanitizeForRtdb({
       uid: user.uid,
       id: user.uid,
@@ -1033,15 +1059,32 @@ export async function joinRoomInRtdb(params: {
       heroId: params.progress.equippedHero,
       petId: params.progress.equippedPet,
       level: Math.max(1, Number(params.progress.level || 1)),
-      ready: existingPlayer?.ready ?? false,
+      ready: existingPlayer?.ready ?? (isPlaying ? true : false),
       isHost: existingPlayer?.isHost ?? room.hostId === user.uid,
       team: isTeam ? assignedTeam ?? 'gold' : 'none',
       joinedAt: existingPlayer?.joinedAt ?? serverTimestamp(),
+      connected: true,
+      isBotControlled: false,
+      ...(isPlaying ? { rejoinedAt: serverTimestamp() } : {}),
     });
 
     const playerRef = ref(rtdb, `rooms/${upper}/players/${user.uid}`);
+    await onDisconnect(playerRef).cancel().catch(() => {});
     await set(playerRef, playerPayload);
-    await onDisconnect(playerRef).remove().catch(() => {});
+    if (isPlaying) {
+      await onDisconnect(playerRef)
+        .update(
+          sanitizeForRtdb({
+            connected: false,
+            isBotControlled: true,
+            leftAt: serverTimestamp(),
+          })
+        )
+        .catch(() => {});
+      await setActiveRoomCodeInRtdb(user.uid, upper);
+    } else {
+      await onDisconnect(playerRef).remove().catch(() => {});
+    }
     await update(roomRef, sanitizeForRtdb({ updatedAt: serverTimestamp() })).catch(() => {});
 
     const updatedPlayers = existingPlayer
@@ -1055,6 +1098,9 @@ export async function joinRoomInRtdb(params: {
                 heroId: params.progress.equippedHero,
                 petId: params.progress.equippedPet,
                 team: assignedTeam,
+                connected: true,
+                isBotControlled: false,
+                ...(isPlaying ? { rejoinedAt: Date.now() } : {}),
               }
             : p
         )
@@ -1069,10 +1115,12 @@ export async function joinRoomInRtdb(params: {
             heroId: params.progress.equippedHero,
             petId: params.progress.equippedPet,
             level: Math.max(1, Number(params.progress.level || 1)),
-            ready: false,
+            ready: isPlaying ? true : false,
             isHost: room.hostId === user.uid,
             team: assignedTeam,
             joinedAt: Date.now(),
+            connected: true,
+            isBotControlled: false,
           },
         ];
 
@@ -1096,10 +1144,363 @@ export async function verifyActiveRoomInRtdb(roomCode: string): Promise<GameRoom
     const snap = await get(ref(rtdb, `rooms/${upper}`));
     if (!snap.exists()) return null;
     const room = normalizeRoomFromRtdb(snap.val());
-    if (!room || room.status === 'finished') return null;
+    if (!room || room.status === 'finished' || room.status === 'abandoned') return null;
     return room;
   } catch {
     return null;
+  }
+}
+
+export async function setActiveRoomCodeInRtdb(
+  uid: string,
+  roomCode: string | null
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!uid || !user || user.uid !== uid) return;
+  const activeRef = ref(rtdb, `users/${uid}/activeRoomCode`);
+  if (!roomCode) {
+    await remove(activeRef).catch(() => {});
+  } else {
+    await set(activeRef, roomCode.trim().toUpperCase()).catch(() => {});
+  }
+}
+
+export async function armLobbyDisconnectInRtdb(roomCode: string, uid: string): Promise<void> {
+  const user = auth.currentUser;
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !uid || !user || user.uid !== uid) return;
+  const playerRef = ref(rtdb, `rooms/${upper}/players/${uid}`);
+  await onDisconnect(playerRef).cancel().catch(() => {});
+  await onDisconnect(playerRef).remove().catch(() => {});
+  await setActiveRoomCodeInRtdb(uid, null);
+}
+
+export async function armPlayingDisconnectInRtdb(roomCode: string, uid: string): Promise<void> {
+  const user = auth.currentUser;
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !uid || !user || user.uid !== uid) return;
+  const playerRef = ref(rtdb, `rooms/${upper}/players/${uid}`);
+  await onDisconnect(playerRef).cancel().catch(() => {});
+  await update(
+    playerRef,
+    sanitizeForRtdb({
+      connected: true,
+      isBotControlled: false,
+    })
+  ).catch(() => {});
+  await onDisconnect(playerRef)
+    .update(
+      sanitizeForRtdb({
+        connected: false,
+        isBotControlled: true,
+        leftAt: serverTimestamp(),
+      })
+    )
+    .catch(() => {});
+  await setActiveRoomCodeInRtdb(uid, upper);
+}
+
+export async function leaveMatchSoftlyInRtdb(
+  roomCode: string,
+  uid: string
+): Promise<'bot_takeover' | 'abandoned'> {
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !uid) return 'abandoned';
+  const playerRef = ref(rtdb, `rooms/${upper}/players/${uid}`);
+  await onDisconnect(playerRef).cancel().catch(() => {});
+
+  let outcome: 'bot_takeover' | 'abandoned' = 'bot_takeover';
+  try {
+    await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
+      if (!cur || typeof cur !== 'object') {
+        outcome = 'abandoned';
+        return cur;
+      }
+      const normalized = normalizeRoomFromRtdb(cur);
+      if (!normalized || normalized.status !== 'playing') {
+        outcome = 'abandoned';
+        return cur;
+      }
+      const nextPlayers = normalized.players.map((p) =>
+        p.id === uid
+          ? {
+              ...p,
+              connected: false,
+              isBotControlled: true,
+              leftAt: Date.now(),
+            }
+          : p
+      );
+      const remainingHumans = nextPlayers.filter(
+        (p) => p.connected !== false && !p.isBotControlled && !p.isBot
+      );
+      if (remainingHumans.length === 0) {
+        outcome = 'abandoned';
+        const abandonedRoom: GameRoom = {
+          ...normalized,
+          status: 'abandoned',
+          players: nextPlayers,
+          updatedAt: Date.now(),
+        };
+        return toRtdbRoomPayload(abandonedRoom);
+      }
+
+      outcome = 'bot_takeover';
+      const nextHostId = remainingHumans.some((p) => p.id === normalized.hostId)
+        ? normalized.hostId
+        : remainingHumans[0].id;
+      const updatedRoom: GameRoom = {
+        ...normalized,
+        hostId: nextHostId,
+        hostUid: nextHostId,
+        players: nextPlayers.map((p) => ({
+          ...p,
+          isHost: p.id === nextHostId,
+        })),
+        updatedAt: Date.now(),
+      };
+      return toRtdbRoomPayload(updatedRoom);
+    });
+  } catch {
+    outcome = 'abandoned';
+  }
+
+  if (outcome === 'abandoned') {
+    await setActiveRoomCodeInRtdb(uid, null);
+    await remove(ref(rtdb, `rooms/${upper}`)).catch(() => {});
+  }
+  return outcome;
+}
+
+export async function cleanupAbandonedRoomIfEmptyInRtdb(roomCode: string): Promise<void> {
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper) return;
+  try {
+    let wasAbandoned = false;
+    await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
+      if (!cur || typeof cur !== 'object') return cur;
+      const normalized = normalizeRoomFromRtdb(cur);
+      if (!normalized || normalized.status !== 'playing') return cur;
+      const remainingHumans = normalized.players.filter(
+        (p) => p.connected !== false && !p.isBotControlled && !p.isBot
+      );
+      if (remainingHumans.length > 0) return cur;
+      wasAbandoned = true;
+      return toRtdbRoomPayload({
+        ...normalized,
+        status: 'abandoned',
+        updatedAt: Date.now(),
+      });
+    });
+    if (wasAbandoned) {
+      await remove(ref(rtdb, `rooms/${upper}`)).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export async function getRecoverableMatchForUserInRtdb(
+  uid: string
+): Promise<ActiveMatchRecovery | null> {
+  const user = auth.currentUser;
+  if (!uid || !user || user.uid !== uid) return null;
+  try {
+    const codeSnap = await get(ref(rtdb, `users/${uid}/activeRoomCode`));
+    if (!codeSnap.exists()) return null;
+    const roomCode = String(codeSnap.val() ?? '').trim().toUpperCase();
+    if (!roomCode) {
+      await setActiveRoomCodeInRtdb(uid, null);
+      return null;
+    }
+    const roomSnap = await get(ref(rtdb, `rooms/${roomCode}`));
+    if (!roomSnap.exists()) {
+      await setActiveRoomCodeInRtdb(uid, null);
+      return null;
+    }
+    const room = normalizeRoomFromRtdb(roomSnap.val());
+    if (!room || room.status !== 'playing') {
+      await setActiveRoomCodeInRtdb(uid, null);
+      return null;
+    }
+    const hasMySlot = room.players.some((p) => (p.uid || p.id) === uid);
+    if (!hasMySlot) {
+      await setActiveRoomCodeInRtdb(uid, null);
+      return null;
+    }
+    // Check stale matches > 30 mins
+    if (Date.now() - room.updatedAt > 30 * 60 * 1000) {
+      await setActiveRoomCodeInRtdb(uid, null);
+      return null;
+    }
+    const gameMeta = GAMES_CATALOG.find((g) => g.id === room.gameId);
+    return {
+      roomCode,
+      gameId: room.gameId,
+      gameTitle: gameMeta?.name ?? room.gameId.toUpperCase(),
+      mode: room.roomFormat === 'team_2v2' || room.mode === 'team' ? 'team' : 'ffa',
+      level: room.level,
+      updatedAt: room.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function rejoinActiveMatchInRtdb(
+  roomCode: string,
+  progress: PlayerProgress
+): Promise<GameRoom | null> {
+  const user = auth.currentUser;
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !user || user.isAnonymous) return null;
+  try {
+    await user.getIdToken();
+    const roomRef = ref(rtdb, `rooms/${upper}`);
+    const snap = await get(roomRef);
+    if (!snap.exists()) {
+      await setActiveRoomCodeInRtdb(user.uid, null);
+      return null;
+    }
+    const room = normalizeRoomFromRtdb(snap.val());
+    if (!room || room.status !== 'playing') {
+      await setActiveRoomCodeInRtdb(user.uid, null);
+      return null;
+    }
+    const existing = room.players.find((p) => (p.uid || p.id) === user.uid);
+    if (!existing) {
+      await setActiveRoomCodeInRtdb(user.uid, null);
+      return null;
+    }
+
+    const playerRef = ref(rtdb, `rooms/${upper}/players/${user.uid}`);
+    await update(
+      playerRef,
+      sanitizeForRtdb({
+        connected: true,
+        isBotControlled: false,
+        rejoinedAt: serverTimestamp(),
+        nickname: progress.playerName,
+        name: progress.playerName,
+        avatarId: progress.avatarId,
+        ...(progress.equippedHero ? { heroId: progress.equippedHero } : {}),
+        ...(progress.equippedPet ? { petId: progress.equippedPet } : {}),
+      })
+    );
+    await armPlayingDisconnectInRtdb(upper, user.uid);
+    await update(roomRef, sanitizeForRtdb({ updatedAt: serverTimestamp() })).catch(() => {});
+    const freshSnap = await get(roomRef);
+    return freshSnap.exists() ? normalizeRoomFromRtdb(freshSnap.val()) : room;
+  } catch {
+    return null;
+  }
+}
+
+export async function dismissActiveRoomRejoinInRtdb(
+  uid: string,
+  roomCode?: string
+): Promise<void> {
+  await setActiveRoomCodeInRtdb(uid, null);
+  if (roomCode) {
+    const upper = roomCode.trim().toUpperCase();
+    await onDisconnect(ref(rtdb, `rooms/${upper}/players/${uid}`)).cancel().catch(() => {});
+    await cleanupAbandonedRoomIfEmptyInRtdb(upper);
+  }
+}
+
+export async function requestRematchInRtdb(
+  roomCode: string,
+  requester: { uid: string; name: string }
+): Promise<RoomRematchState | null> {
+  const user = auth.currentUser;
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !user || user.uid !== requester.uid) return null;
+  const rematchRef = ref(rtdb, `rooms/${upper}/rematch`);
+  const nowServer = getServerNow();
+  try {
+    const res = await runTransaction(rematchRef, (cur) => {
+      const existing = normalizeRematchState(cur);
+      if (existing && existing.status === 'pending' && Date.now() < existing.expiresAt) {
+        return sanitizeForRtdb({
+          ...existing,
+          responses: {
+            ...existing.responses,
+            [requester.uid]: 'accepted',
+          },
+        });
+      }
+      return sanitizeForRtdb({
+        requestId: `rm_${upper}_${nowServer}`,
+        requestedByUid: requester.uid,
+        requestedByName: requester.name,
+        status: 'pending',
+        reason: 'none',
+        rejectedByName: '',
+        responses: {
+          [requester.uid]: 'accepted',
+        },
+        createdAt: nowServer,
+        expiresAt: nowServer + 15_000,
+      });
+    });
+    return res.committed ? normalizeRematchState(res.snapshot.val()) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function respondToRematchInRtdb(
+  roomCode: string,
+  uid: string,
+  nickname: string,
+  decision: 'accepted' | 'rejected',
+  reason: 'declined' | 'left' | 'timeout' = 'declined'
+): Promise<RoomRematchState | null> {
+  const user = auth.currentUser;
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper || !uid || !user || user.uid !== uid) return null;
+  const rematchRef = ref(rtdb, `rooms/${upper}/rematch`);
+  try {
+    const res = await runTransaction(rematchRef, (cur) => {
+      const existing = normalizeRematchState(cur);
+      if (!existing) return cur;
+      if (existing.status === 'rejected') return cur;
+      const nextResponses: Record<string, 'accepted' | 'rejected'> = {
+        ...existing.responses,
+        [uid]: decision,
+      };
+      if (decision === 'rejected') {
+        return sanitizeForRtdb({
+          ...existing,
+          status: 'rejected',
+          reason,
+          rejectedByName: nickname,
+          responses: nextResponses,
+        });
+      }
+      return sanitizeForRtdb({
+        ...existing,
+        responses: nextResponses,
+      });
+    });
+    return res.committed ? normalizeRematchState(res.snapshot.val()) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function cancelRematchInRtdb(
+  roomCode: string,
+  uid: string,
+  nickname: string,
+  asLeft = false
+): Promise<void> {
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper) return;
+  if (asLeft) {
+    await respondToRematchInRtdb(upper, uid, nickname, 'rejected', 'left');
+  } else {
+    await remove(ref(rtdb, `rooms/${upper}/rematch`)).catch(() => {});
   }
 }
 

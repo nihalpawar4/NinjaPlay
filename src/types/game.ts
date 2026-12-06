@@ -699,6 +699,31 @@ export interface RoomParticipant {
   isBot?: boolean;
   team?: RoomTeamId;
   joinedAt?: number;
+  connected?: boolean;
+  isBotControlled?: boolean;
+  leftAt?: number;
+  rejoinedAt?: number;
+}
+
+export interface RoomRematchState {
+  requestId: string;
+  requestedByUid: string;
+  requestedByName: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  reason: 'none' | 'declined' | 'left' | 'timeout';
+  rejectedByName: string;
+  responses: Record<string, 'accepted' | 'rejected'>;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ActiveMatchRecovery {
+  roomCode: string;
+  gameId: GameId;
+  gameTitle: string;
+  mode: 'ffa' | 'team';
+  level: number;
+  updatedAt: number;
 }
 
 export interface BingoParticipantState {
@@ -751,8 +776,10 @@ export interface GameRoom {
   roomFormat?: RoomFormat;
   mode?: 'ffa' | 'team';
   level: number;
-  status: 'waiting' | 'playing' | 'finished';
+  status: 'waiting' | 'playing' | 'finished' | 'abandoned';
   players: RoomParticipant[];
+  rematch?: RoomRematchState | null;
+  matchRound?: number;
   matchState?: BingoMatchState;
   stackStormMatch?: StackStormMatchState;
   glowTrailsMatch?: GlowTrailsMatchState;

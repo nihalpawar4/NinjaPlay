@@ -71,6 +71,9 @@ export const RoomLobby: React.FC<{
 
   useEffect(() => {
     if (!room?.code) return;
+    if (room.status === 'waiting') {
+      void backend.armLobbyDisconnect(room.code, progress.playerId);
+    }
     const unsub = backend.subscribeRoom(room.code, (updated) => {
       if (!updated) return;
       setRoom(updated);
@@ -86,7 +89,7 @@ export const RoomLobby: React.FC<{
       }
     });
     return unsub;
-  }, [room?.code]);
+  }, [progress.playerId, room?.code, room?.status]);
 
   const handleCreate = async () => {
     if (roomBusy) return;

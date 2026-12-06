@@ -10,6 +10,8 @@ import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
+import { BotAvatarIcon, BotBadge, BotTakeoverNoticePill } from '../../components/BotAvatarIcon';
+import { useRoomMatchLifecycle } from '../../hooks/useRoomMatchLifecycle';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
@@ -33,6 +35,7 @@ interface HudStandingSlot {
   teamName: 'GOLD' | 'EMERALD' | null;
   isSelf: boolean;
   isTeammate: boolean;
+  isBotControlled?: boolean;
   rank: number;
   lap: number;
 }
@@ -109,6 +112,9 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
   rivalMode,
   onExit,
   onSwitchRival,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onWinLevel,
   onTrialComplete,
   onProgressTick,
@@ -134,6 +140,24 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
   const liveRoomRef = useRef<GameRoom | null>(initialRoom ?? null);
   liveRoomRef.current = liveRoom;
+  const { sortedRoomPlayers, effectiveHostUid, botNotice } = useRoomMatchLifecycle(
+    isRoomMatch ? liveRoom : null,
+    activeProgress.playerId
+  );
+  const effectiveHostUidRef = useRef<string>(effectiveHostUid);
+  effectiveHostUidRef.current = effectiveHostUid;
+  const botControlledIds = useMemo(
+    () =>
+      new Set(
+        sortedRoomPlayers
+          .filter((p) => p.isBotControlled && p.id !== activeProgress.playerId)
+          .map((p) => p.id)
+      ),
+    [activeProgress.playerId, sortedRoomPlayers]
+  );
+  const lastRoomMatchIdRef = useRef<string | null>(
+    initialRoom?.marbleRushMatch?.matchId ?? null
+  );
 
   const [modalMode, setModalMode] = useState<'guide' | 'pause' | null>(() =>
     hasSeenTutorial('marblerush') ? null : 'guide'
@@ -209,7 +233,8 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
 
   // Build consistent marble roster (Strictly real players in Room, VS Rival, or 4-marble Solo)
   const roster = useMemo(() => {
-    const resolvedRoomPlayers = sortRoomPlayersDeterministically(initialRoom?.players);
+    const roomSourcePlayers = liveRoomRef.current?.players ?? initialRoom?.players;
+    const resolvedRoomPlayers = sortRoomPlayersDeterministically(roomSourcePlayers);
 
     if (isRoomMatch && resolvedRoomPlayers.length > 0) {
       const mode = initialRoom?.roomFormat === 'team_2v2' ? 'team' : 'ffa';
@@ -298,15 +323,39 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     initialRoom?.players,
     initialRoom?.roomFormat,
     isRoomMatch,
+    runSeed,
   ]);
 
-  // Multiplayer room packet subscription
+  // Live bot-takeover & host authority updates WITHOUT resetting WebGL track mid-race
+  useEffect(() => {
+    const physics = physicsRef.current;
+    if (!physics || !isRoomMatch) return;
+    physics.setRoomBotTakeoverState(botControlledIds, effectiveHostUid === activeProgress.playerId);
+  }, [activeProgress.playerId, botControlledIds, effectiveHostUid, isRoomMatch]);
+
+  // Multiplayer room packet subscription & seamless Rematch round transition
   useEffect(() => {
     if (!initialRoom?.code) return;
     const unsub = backend.subscribeRoom(initialRoom.code, (updated) => {
       if (!updated) return;
       setLiveRoom(updated);
-      const safePackets = asRecord(updated.marbleRushMatch?.packets);
+      const match = updated.marbleRushMatch;
+      if (
+        match &&
+        lastRoomMatchIdRef.current &&
+        match.matchId !== lastRoomMatchIdRef.current &&
+        updated.status === 'playing'
+      ) {
+        lastRoomMatchIdRef.current = match.matchId;
+        outcomeLockedRef.current = false;
+        setOutcome(null);
+        setRunSeed((s) => s + 1);
+        return;
+      }
+      if (match?.matchId) {
+        lastRoomMatchIdRef.current = match.matchId;
+      }
+      const safePackets = asRecord(match?.packets);
       if (Object.keys(safePackets).length > 0) {
         physicsRef.current?.applyRemotePackets(safePackets, activeProgress.playerId);
       }
@@ -424,7 +473,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       }
 
       const r = liveRoomRef.current;
-      if (r && r.marbleRushMatch && (won || r.hostId === activeProgress.playerId)) {
+      if (r && r.marbleRushMatch && (won || effectiveHostUidRef.current === activeProgress.playerId)) {
         backend
           .updateRoom({
             ...r,
@@ -521,6 +570,12 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
     });
 
     const renderer = new MarbleRushRenderer(canvas, physics, backdropImgRef.current);
+    if (isRoomMatch) {
+      physics.setRoomBotTakeoverState(
+        botControlledIds,
+        effectiveHostUidRef.current === activeProgress.playerId
+      );
+    }
     physicsRef.current = physics;
     rendererRef.current = renderer;
 
@@ -616,6 +671,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
             teamName: m.teamName ?? null,
             isSelf: m.isHuman,
             isTeammate: Boolean(m.isTeammate),
+            isBotControlled: Boolean(m.isBotControlled),
             rank: idx + 1,
             lap: Math.min(levelCfg.laps, m.lap),
           })),
@@ -626,14 +682,24 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       if (
         currentRoom &&
         !physics.ended &&
+        currentRoom.status === 'playing' &&
         currentRoom.marbleRushMatch &&
-        now - lastRoomSyncRef.current > 105
+        now - lastRoomSyncRef.current > 115
       ) {
         lastRoomSyncRef.current = now;
         const pkt = physics.exportHumanPacket();
         backend
           .updateMarblePacket(currentRoom.code, activeProgress.playerId, pkt)
           .catch(() => {});
+        if (effectiveHostUidRef.current === activeProgress.playerId) {
+          for (const m of physics.marbles) {
+            if (m.isBotControlled && m.id !== activeProgress.playerId) {
+              backend
+                .updateMarblePacket(currentRoom.code, m.id, physics.exportMarblePacket(m))
+                .catch(() => {});
+            }
+          }
+        }
       }
 
       if (physics.ended && !outcomeLockedRef.current && !finishTimerRef.current) {
@@ -807,6 +873,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
       className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#1D2D24] select-none touch-none"
       style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      <BotTakeoverNoticePill message={botNotice} />
       {/* PANORAMIC SUNLIT WATERFALL GARDEN BACKDROP (Behind Transparent WebGL Canvas) */}
       <img
         ref={backdropImgRef}
@@ -849,10 +916,15 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
               </div>
             ) : (
               <div className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0B1019]/90 border border-white/20 shadow-[0_3px_10px_rgba(0,0,0,0.65)] whitespace-nowrap">
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: p.colorHex ?? '#2B8AE2' }}
-                />
+                {botControlledIds.has(p.id) ? (
+                  <BotAvatarIcon className="w-3.5 h-3.5 shrink-0" accentColor={p.colorHex} />
+                ) : (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: p.colorHex ?? '#2B8AE2' }}
+                  />
+                )}
+                {botControlledIds.has(p.id) && <BotBadge />}
                 <span className="font-sans font-bold text-[10px] leading-none text-white max-w-[74px] truncate">
                   {p.name}
                 </span>
@@ -997,6 +1069,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                   teamName: r.teamName ?? null,
                   isSelf: r.isHuman,
                   isTeammate: Boolean(r.isTeammate),
+                  isBotControlled: botControlledIds.has(r.id),
                   rank: i + 1,
                   lap: 1,
                 }))
@@ -1009,10 +1082,15 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
                     : 'bg-slate-950/80 border-white/15 text-slate-200'
                 }`}
               >
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: s.colorHex }}
-                />
+                {s.isBotControlled ? (
+                  <BotAvatarIcon className="w-3.5 h-3.5 shrink-0" accentColor={s.colorHex} />
+                ) : (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: s.colorHex }}
+                  />
+                )}
+                {s.isBotControlled && <BotBadge />}
                 <span className="truncate max-w-[66px]">
                   {s.isSelf ? `YOU • ${s.label}` : s.label}
                 </span>
@@ -1228,6 +1306,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
           gameId="marblerush"
           level={level}
           progress={activeProgress}
+          room={isRoomMatch ? liveRoom : undefined}
           primaryActionLabel={
             trialContext
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
@@ -1261,6 +1340,9 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
               ? handleRetry
               : undefined
           }
+          onPlayVsBot={onPlayVsBot}
+          onCreateNewRoom={onCreateNewRoom}
+          onReturnToLobby={onReturnToLobby}
           onExitHome={onExit}
           exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />

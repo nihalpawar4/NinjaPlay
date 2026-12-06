@@ -1,5 +1,6 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ActiveMatchRecovery,
   ActiveTrialContext,
   AuthGateStatus,
   BoxRewardResult,
@@ -58,6 +59,7 @@ import {
   hasTrialsNotificationBadge,
 } from './engine/trialsEngine';
 import { LAZY_GAME_MODULES } from './games/registry';
+import { toRivalModeConfig } from './data/rivals';
 import { LandingPage } from './screens/LandingPage';
 import { SplashLoader } from './screens/SplashLoader';
 import { AuthScreen } from './screens/AuthScreen';
@@ -197,6 +199,8 @@ function NinjaPlayAppShell() {
   const [toast, setToast] = useState<string | null>(null);
   const [incomingInvite, setIncomingInvite] = useState<RoomInvite | null>(null);
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [recoverableMatch, setRecoverableMatch] = useState<ActiveMatchRecovery | null>(null);
+  const [rejoinBusy, setRejoinBusy] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -246,6 +250,67 @@ function NinjaPlayAppShell() {
       unsubPassExpired();
     };
   }, []);
+
+  // Check if the authenticated player has an active live match to rejoin on boot / hub return
+  useEffect(() => {
+    if (authGate.status !== 'ready') {
+      setRecoverableMatch(null);
+      return;
+    }
+    if (screen === 'playing' || screen === 'lobby' || screen === 'landing' || screen === 'splash' || screen === 'auth' || screen === 'nickname') {
+      return;
+    }
+    let cancelled = false;
+    void backend.getRecoverableMatchForUser(progress.playerId).then((rec) => {
+      if (!cancelled) {
+        setRecoverableMatch(rec);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [authGate.status, progress.playerId, screen]);
+
+  const handleRejoinActiveMatch = useCallback(
+    async (rec: ActiveMatchRecovery) => {
+      if (rejoinBusy) return;
+      setRejoinBusy(true);
+      try {
+        const joined = await backend.rejoinActiveMatch(rec.roomCode, progressRef.current);
+        if (!joined || joined.status !== 'playing') {
+          setRecoverableMatch(null);
+          showToast('Match ended or is no longer active.');
+          return;
+        }
+        setRecoverableMatch(null);
+        setActiveTrial(null);
+        setActiveRival(null);
+        activeRoomRef.current = joined;
+        setActiveRoom(joined);
+        selectedGameRef.current = joined.gameId;
+        setSelectedGame(joined.gameId);
+        setActiveLevel(joined.level);
+        syncBrowserUrl({ kind: 'room', roomCode: joined.code }, 'push');
+        setScreen('playing');
+        showToast(`Rejoined ${rec.gameTitle} • Control restored!`);
+      } catch {
+        setRecoverableMatch(null);
+        showToast('Could not rejoin match.');
+      } finally {
+        setRejoinBusy(false);
+      }
+    },
+    [rejoinBusy, showToast]
+  );
+
+  const handleLeaveActiveMatch = useCallback(
+    async (rec: ActiveMatchRecovery) => {
+      setRecoverableMatch(null);
+      await backend.dismissActiveRoomRejoin(progressRef.current.playerId, rec.roomCode);
+      showToast(`Left Room ${rec.roomCode}`);
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     if (!isPlayPassActive(progress.playPass)) return;
@@ -1443,6 +1508,10 @@ function NinjaPlayAppShell() {
                   <HomeHub
                     progress={progress}
                     onlineCount={onlinePlayers.filter((p) => isPlayerLiveOnline(p)).length}
+                    recoverableMatch={recoverableMatch}
+                    rejoinBusy={rejoinBusy}
+                    onRejoinActiveMatch={handleRejoinActiveMatch}
+                    onLeaveActiveMatch={handleLeaveActiveMatch}
                     onNavigateTab={handleTabSelect}
                     onOpenOnline={() => {
                       setRanksInitialMode('online');
@@ -1482,6 +1551,10 @@ function NinjaPlayAppShell() {
                   <GamesHub
                     progress={progress}
                     onlineCount={onlinePlayers.filter((p) => isPlayerLiveOnline(p)).length}
+                    recoverableMatch={recoverableMatch}
+                    rejoinBusy={rejoinBusy}
+                    onRejoinActiveMatch={handleRejoinActiveMatch}
+                    onLeaveActiveMatch={handleLeaveActiveMatch}
                     selectedGame={selectedGame}
                     onSelectGame={setSelectedGame}
                     onBack={() => navigateTo({ kind: 'home' }, 'push')}
@@ -1645,11 +1718,16 @@ function NinjaPlayAppShell() {
                         onExit={() => {
                           const wasTrial = Boolean(activeTrialRef.current);
                           const wasRival = Boolean(activeRival);
-                          const roomCode = activeRoomRef.current?.code;
+                          const exitingRoom = activeRoomRef.current;
+                          const roomCode = exitingRoom?.code;
                           activeRoomRef.current = null;
                           setActiveRoom(null);
                           if (roomCode) {
-                            void backend.leaveRoom(roomCode, progress.playerId);
+                            void backend.exitRoomSmart(roomCode, progress.playerId).then(() => {
+                              void backend.getRecoverableMatchForUser(progress.playerId).then((rec) => {
+                                setRecoverableMatch(rec);
+                              });
+                            });
                           }
                           setActiveTrial(null);
                           setActiveRival(null);
@@ -1658,6 +1736,8 @@ function NinjaPlayAppShell() {
                               ? { kind: 'trials' }
                               : wasRival
                               ? { kind: 'games' }
+                              : roomCode
+                              ? { kind: 'home' }
                               : { kind: 'map', gameId: selectedGame },
                             'push'
                           );
@@ -1669,6 +1749,48 @@ function NinjaPlayAppShell() {
                           setActiveRival(null);
                           setLauncherRequest({ gameId: selectedGame, mode: 'rival' });
                           navigateTo({ kind: 'games' }, 'push');
+                        }}
+                        onPlayVsBot={(gId, lv) => {
+                          activeRoomRef.current = null;
+                          setActiveRoom(null);
+                          setActiveTrial(null);
+                          setActiveRival(toRivalModeConfig('roko'));
+                          selectedGameRef.current = gId;
+                          setSelectedGame(gId);
+                          setActiveLevel(lv);
+                          setScreen('playing');
+                        }}
+                        onCreateNewRoom={(gId, lv, fmt) => {
+                          void handleCreateRoomFlow(gId, fmt ?? 'ffa', lv).catch((err) => {
+                            showToast(
+                              err instanceof Error && err.message
+                                ? err.message
+                                : 'Could not create new room right now.'
+                            );
+                          });
+                        }}
+                        onReturnToLobby={(finishedRoom) => {
+                          void backend
+                            .returnRoomToLobby(finishedRoom.code, progress.playerId)
+                            .then((resetRoom) => {
+                              const nextLobbyRoom: GameRoom =
+                                resetRoom ?? {
+                                  ...finishedRoom,
+                                  status: 'waiting',
+                                  rematch: null,
+                                };
+                              activeRoomRef.current = nextLobbyRoom;
+                              setActiveRoom(nextLobbyRoom);
+                              setActiveTrial(null);
+                              setActiveRival(null);
+                              selectedGameRef.current = nextLobbyRoom.gameId;
+                              setSelectedGame(nextLobbyRoom.gameId);
+                              setScreen('lobby');
+                              syncBrowserUrl(
+                                { kind: 'room', roomCode: nextLobbyRoom.code },
+                                'replace'
+                              );
+                            });
                         }}
                         onWinLevel={handleWinLevel}
                         onTrialComplete={handleTrialComplete}

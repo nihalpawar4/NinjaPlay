@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ActiveMatchRecovery,
   GameId,
   PlayerProgress,
   RivalModeConfig,
   RoomFormat,
   UpcomingWorldMeta,
 } from '../types/game';
+import { ActiveMatchRejoinBanner } from '../components/ActiveMatchRejoinBanner';
 import { NinjaPlayLogo } from '../assets/svg/NinjaPlayLogo';
 import { GameArtwork } from '../assets/svg/GameArtwork';
 import { CheckCircleIcon, MapCompassIcon, PadlockIcon } from '../assets/svg/Icons';
@@ -69,6 +71,10 @@ const UpcomingStepGraphic: React.FC<{ idx: number; accent: string }> = ({ idx, a
 export const GamesHub: React.FC<{
   progress: PlayerProgress;
   onlineCount: number;
+  recoverableMatch?: ActiveMatchRecovery | null;
+  rejoinBusy?: boolean;
+  onRejoinActiveMatch?: (rec: ActiveMatchRecovery) => void;
+  onLeaveActiveMatch?: (rec: ActiveMatchRecovery) => void;
   selectedGame: GameId;
   onSelectGame: (gameId: GameId) => void;
   onBack: () => void;
@@ -84,6 +90,10 @@ export const GamesHub: React.FC<{
 }> = ({
   progress,
   onlineCount,
+  recoverableMatch,
+  rejoinBusy,
+  onRejoinActiveMatch,
+  onLeaveActiveMatch,
   selectedGame,
   onSelectGame,
   onBack,
@@ -263,6 +273,16 @@ export const GamesHub: React.FC<{
           <OnlineCountPill count={onlineCount} onClick={onOpenOnline} />
         </div>
       </div>
+
+      {/* ACTIVE MATCH REJOIN BANNER */}
+      {recoverableMatch && onRejoinActiveMatch && onLeaveActiveMatch && (
+        <ActiveMatchRejoinBanner
+          recovery={recoverableMatch}
+          busy={rejoinBusy}
+          onRejoin={onRejoinActiveMatch}
+          onLeave={onLeaveActiveMatch}
+        />
+      )}
 
       {/* Filter Bar */}
       <div className="relative z-20 mt-2 flex justify-center">

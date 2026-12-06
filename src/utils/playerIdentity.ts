@@ -28,6 +28,16 @@ export interface PlayerIdentity {
   isTeammate: boolean;
   teamName: 'GOLD' | 'EMERALD' | null;
   slotIndex: number;
+  isBotControlled: boolean;
+  connected: boolean;
+}
+
+export function getEffectiveHostUid(sortedPlayers: RoomParticipant[]): string {
+  const ordered = sortRoomPlayersDeterministically(sortedPlayers);
+  const firstConnectedHuman = ordered.find(
+    (p) => p.connected !== false && !p.isBotControlled && !p.isBot
+  );
+  return firstConnectedHuman?.id || firstConnectedHuman?.uid || ordered[0]?.id || ordered[0]?.uid || '';
 }
 
 export function sortRoomPlayersDeterministically(
@@ -111,6 +121,8 @@ export function getPlayerIdentity(
       isTeammate: !isSelf && teamName === selfTeam,
       teamName,
       slotIndex: idx,
+      isBotControlled: Boolean(player?.isBotControlled),
+      connected: player ? player.connected !== false : true,
     };
   }
 
@@ -123,5 +135,7 @@ export function getPlayerIdentity(
     isTeammate: false,
     teamName: null,
     slotIndex: idx,
+    isBotControlled: Boolean(player?.isBotControlled),
+    connected: player ? player.connected !== false : true,
   };
 }

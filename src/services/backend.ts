@@ -3,19 +3,30 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
+  armLobbyDisconnectInRtdb,
+  armPlayingDisconnectInRtdb,
+  cancelRematchInRtdb,
+  cleanupAbandonedRoomIfEmptyInRtdb,
   clearClientSessionStorage,
   checkNicknameAvailable as checkNicknameAvailableRtdb,
   completeNicknameSetup as completeNicknameSetupRtdb,
   createAccountWithEmail as createAccountWithEmailRtdb,
   createRoomInRtdb,
+  dismissActiveRoomRejoinInRtdb,
   expirePlayPassInRtdb,
+  getRecoverableMatchForUserInRtdb,
   joinRoomInRtdb,
+  leaveMatchSoftlyInRtdb,
   normalizeRoomFromRtdb,
   purchasePlayPassInRtdb,
   readUserGateData,
+  rejoinActiveMatchInRtdb,
+  requestRematchInRtdb,
+  respondToRematchInRtdb,
   saveUserProfileToRtdb,
   sendInviteInRtdb,
   sendPasswordReset as sendPasswordResetRtdb,
+  setActiveRoomCodeInRtdb,
   setWishlistNotify as setWishlistNotifyRtdb,
   signInWithEmail as signInWithEmailRtdb,
   signInWithGoogleAccount as signInWithGoogleRtdb,
@@ -65,6 +76,7 @@ import {
 } from './playPassService';
 import { auth, rtdb } from '../firebase/firebaseConfig';
 import {
+  ActiveMatchRecovery,
   AuthGateStatus,
   AvatarId,
   BingoMatchState,
@@ -82,6 +94,8 @@ import {
   PlayerProgress,
   RoomFormat,
   RoomInvite,
+  RoomParticipant,
+  RoomRematchState,
   RoomTeamId,
   StackStormMatchState,
   StackStormMode,
@@ -925,18 +939,32 @@ class NinjaBackendService {
     if (!code || !playerId) return;
     const upper = code.trim().toUpperCase();
     try {
+      await setActiveRoomCodeInRtdb(playerId, null);
       await onDisconnect(ref(rtdb, `rooms/${upper}/players/${playerId}`)).cancel().catch(() => {});
-      await remove(ref(rtdb, `rooms/${upper}/players/${playerId}`)).catch(() => {});
       await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
         if (!cur || typeof cur !== 'object') return null;
         const normalized = normalizeRoomFromRtdb(cur);
         if (!normalized) return null;
+        const leavingPlayer = normalized.players.find((p) => p.id === playerId);
         const remaining = normalized.players.filter((p) => p.id !== playerId);
         if (remaining.length === 0) {
           return null;
         }
         const hostStillHere = remaining.some((p) => p.id === normalized.hostId);
         const nextHostId = hostStillHere ? normalized.hostId : remaining[0].id;
+        let nextRematch = normalized.rematch ?? null;
+        if (nextRematch && nextRematch.status === 'pending') {
+          nextRematch = {
+            ...nextRematch,
+            status: 'rejected',
+            reason: 'left',
+            rejectedByName: leavingPlayer?.nickname ?? leavingPlayer?.name ?? 'Player',
+            responses: {
+              ...nextRematch.responses,
+              [playerId]: 'rejected',
+            },
+          };
+        }
         const nextRoom: GameRoom = {
           ...normalized,
           hostId: nextHostId,
@@ -945,6 +973,7 @@ class NinjaBackendService {
             ...p,
             isHost: p.id === nextHostId,
           })),
+          rematch: nextRematch,
           updatedAt: Date.now(),
         };
         return toRtdbRoomPayload(nextRoom);
@@ -960,6 +989,144 @@ class NinjaBackendService {
       }
     } catch {
       // ignore
+    }
+  }
+
+  public async armLobbyDisconnect(code: string, playerId: string): Promise<void> {
+    return armLobbyDisconnectInRtdb(code, playerId);
+  }
+
+  public async armPlayingDisconnect(code: string, playerId: string): Promise<void> {
+    return armPlayingDisconnectInRtdb(code, playerId);
+  }
+
+  public async leaveMatchSoftly(
+    code: string,
+    playerId: string
+  ): Promise<'bot_takeover' | 'abandoned'> {
+    return leaveMatchSoftlyInRtdb(code, playerId);
+  }
+
+  /**
+   * Smart room exit: if match is currently `'playing'` in RTDB, converts the player
+   * cleanly into Bot Takeover and keeps activeRoomCode for Rejoin; otherwise
+   * removes player slot, rejects any pending rematch with `'left'`, and clears activeRoomCode.
+   */
+  public async exitRoomSmart(code: string, playerId: string): Promise<void> {
+    if (!code || !playerId) return;
+    const upper = code.trim().toUpperCase();
+    let liveStatus: GameRoom['status'] | undefined = this.readCacheRooms()[upper]?.status;
+    try {
+      const snap = await get(ref(rtdb, `rooms/${upper}/status`));
+      if (snap.exists()) {
+        liveStatus = snap.val() as GameRoom['status'];
+      }
+    } catch {
+      // fallback to cache status
+    }
+    if (liveStatus === 'playing') {
+      await leaveMatchSoftlyInRtdb(upper, playerId);
+      return;
+    }
+    await this.leaveRoom(upper, playerId);
+  }
+
+  public async cleanupAbandonedRoomIfEmpty(code: string): Promise<void> {
+    return cleanupAbandonedRoomIfEmptyInRtdb(code);
+  }
+
+  public async getRecoverableMatchForUser(uid: string): Promise<ActiveMatchRecovery | null> {
+    return getRecoverableMatchForUserInRtdb(uid);
+  }
+
+  public async rejoinActiveMatch(
+    roomCode: string,
+    progress: PlayerProgress
+  ): Promise<GameRoom | null> {
+    return rejoinActiveMatchInRtdb(roomCode, progress);
+  }
+
+  public async dismissActiveRoomRejoin(uid: string, roomCode?: string): Promise<void> {
+    return dismissActiveRoomRejoinInRtdb(uid, roomCode);
+  }
+
+  public async requestRematch(
+    roomCode: string,
+    requester: { uid: string; name: string }
+  ): Promise<RoomRematchState | null> {
+    return requestRematchInRtdb(roomCode, requester);
+  }
+
+  public async respondToRematch(
+    roomCode: string,
+    uid: string,
+    nickname: string,
+    decision: 'accepted' | 'rejected',
+    reason: 'declined' | 'left' | 'timeout' = 'declined'
+  ): Promise<RoomRematchState | null> {
+    return respondToRematchInRtdb(roomCode, uid, nickname, decision, reason);
+  }
+
+  public async cancelRematch(
+    roomCode: string,
+    uid: string,
+    nickname: string,
+    asLeft = false
+  ): Promise<void> {
+    return cancelRematchInRtdb(roomCode, uid, nickname, asLeft);
+  }
+
+  public async returnRoomToLobby(code: string, playerId: string): Promise<GameRoom | null> {
+    const upper = code.trim().toUpperCase();
+    if (!upper) return null;
+    try {
+      const txRes = await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
+        if (!cur || typeof cur !== 'object') return cur;
+        const normalized = normalizeRoomFromRtdb(cur);
+        if (!normalized) return cur;
+        const nextPlayers = normalized.players
+          .filter((p) => p.connected !== false && !p.isBotControlled)
+          .map((p) => ({
+            ...p,
+            connected: true,
+            isBotControlled: false,
+            ready: p.id === normalized.hostId,
+          }));
+        const ensuredPlayers = nextPlayers.some((p) => p.id === playerId)
+          ? nextPlayers
+          : [
+              ...nextPlayers,
+              ...normalized.players
+                .filter((p) => p.id === playerId)
+                .map((p) => ({ ...p, connected: true, isBotControlled: false, ready: false })),
+            ];
+        const nextHostId = ensuredPlayers.some((p) => p.id === normalized.hostId)
+          ? normalized.hostId
+          : ensuredPlayers[0]?.id ?? normalized.hostId;
+        const nextRoom: GameRoom = {
+          code: normalized.code,
+          hostId: nextHostId,
+          hostUid: nextHostId,
+          gameId: normalized.gameId,
+          ...(normalized.gameMode ? { gameMode: normalized.gameMode } : {}),
+          roomFormat: normalized.roomFormat,
+          mode: normalized.mode,
+          level: normalized.level,
+          status: 'waiting',
+          players: ensuredPlayers.map((p) => ({ ...p, isHost: p.id === nextHostId })),
+          rematch: null,
+          matchRound: Math.max(1, normalized.matchRound ?? 1),
+          createdAt: normalized.createdAt,
+          updatedAt: Date.now(),
+        };
+        return toRtdbRoomPayload(nextRoom);
+      });
+      await armLobbyDisconnectInRtdb(upper, playerId);
+      const resRoom = txRes.committed ? normalizeRoomFromRtdb(txRes.snapshot.val()) : null;
+      if (resRoom) this.writeCacheRoom(resRoom);
+      return resRoom;
+    } catch {
+      return null;
     }
   }
 
@@ -1023,6 +1190,10 @@ class NinjaBackendService {
   public async updateRoom(room: GameRoom, throwOnError = false): Promise<void> {
     const stamped = { ...room, updatedAt: Date.now() };
     this.writeCacheRoom(stamped);
+    const uid = auth.currentUser?.uid;
+    if (uid && (stamped.status === 'finished' || stamped.status === 'abandoned')) {
+      void setActiveRoomCodeInRtdb(uid, null);
+    }
     try {
       await update(ref(rtdb, `rooms/${room.code}`), toRtdbRoomPayload(stamped));
     } catch (err) {
@@ -1102,19 +1273,21 @@ class NinjaBackendService {
     ).catch(() => {});
   }
 
-  public async startRoomMatch(code: string): Promise<GameRoom | null> {
-    const upper = code.toUpperCase();
-    let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
-    try {
-      const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
-    } catch {
-      // ignore
-    }
-    const roomPlayers = sortRoomPlayersDeterministically(asArray(room?.players));
-    if (!room || roomPlayers.length < 2) return null;
-
-    const now = Date.now();
+  private buildFreshRoomWithMatch(
+    room: GameRoom,
+    rawPlayers: RoomParticipant[],
+    nextRound: number
+  ): GameRoom {
+    const upper = room.code.toUpperCase();
+    const roomPlayers = sortRoomPlayersDeterministically(rawPlayers).map((p, idx) => ({
+      ...p,
+      isHost: idx === 0,
+      ready: true,
+      connected: true,
+      isBotControlled: false,
+    }));
+    const hostId = roomPlayers[0]?.id ?? room.hostId;
+    const now = Date.now() + nextRound * 37;
     const turnOrder = roomPlayers.map((p) => p.id);
     const initialScores: Record<string, number> = {};
     for (const pid of turnOrder) initialScores[pid] = 0;
@@ -1130,9 +1303,9 @@ class NinjaBackendService {
         colorIdx: idx % 5,
       }));
       const glowTrailsMatch: GlowTrailsMatchState = {
-        matchId: `gt_${upper}_${now}`,
+        matchId: `gt_${upper}_r${nextRound}_${now}`,
         level: room.level,
-        seed: cfg.seed,
+        seed: cfg.seed + nextRound * 13,
         twist: cfg.twist,
         targetPercent: cfg.targetPercent,
         durationSec: cfg.durationSec,
@@ -1143,23 +1316,25 @@ class NinjaBackendService {
         winnerId: null,
         status: 'active',
       };
-      const updatedGlowRoom: GameRoom = {
+      return {
         ...room,
+        hostId,
+        hostUid: hostId,
         players: roomPlayers,
         status: 'playing',
+        rematch: null,
+        matchRound: nextRound,
         glowTrailsMatch,
         updatedAt: now,
       };
-      await this.updateRoom(updatedGlowRoom, true);
-      return updatedGlowRoom;
     }
 
     if (room.gameId === 'monsoonlane') {
       const cfg = getMonsoonLaneLevel(room.level);
       const monsoonLaneMatch: MonsoonLaneMatchState = {
-        matchId: `ml_${upper}_${now}`,
+        matchId: `ml_${upper}_r${nextRound}_${now}`,
         level: room.level,
-        seed: cfg.seed,
+        seed: cfg.seed + nextRound * 13,
         twist: cfg.twist,
         timeLimitSec: cfg.timeLimitSec,
         startedAt: now,
@@ -1169,15 +1344,17 @@ class NinjaBackendService {
         winnerId: null,
         status: 'active',
       };
-      const updatedMonsoonRoom: GameRoom = {
+      return {
         ...room,
+        hostId,
+        hostUid: hostId,
         players: roomPlayers,
         status: 'playing',
+        rematch: null,
+        matchRound: nextRound,
         monsoonLaneMatch,
         updatedAt: now,
       };
-      await this.updateRoom(updatedMonsoonRoom, true);
-      return updatedMonsoonRoom;
     }
 
     if (room.gameId === 'marblerush') {
@@ -1191,9 +1368,9 @@ class NinjaBackendService {
         colorIdx: idx % 4,
       }));
       const marbleRushMatch: MarbleRushMatchState = {
-        matchId: `mr_${upper}_${now}`,
+        matchId: `mr_${upper}_r${nextRound}_${now}`,
         level: room.level,
-        seed: cfg.seed,
+        seed: cfg.seed + nextRound * 13,
         twist: cfg.twist,
         laps: cfg.laps,
         startedAt: now,
@@ -1204,15 +1381,17 @@ class NinjaBackendService {
         winnerId: null,
         status: 'active',
       };
-      const updatedMarbleRoom: GameRoom = {
+      return {
         ...room,
+        hostId,
+        hostUid: hostId,
         players: roomPlayers,
         status: 'playing',
+        rematch: null,
+        matchRound: nextRound,
         marbleRushMatch,
         updatedAt: now,
       };
-      await this.updateRoom(updatedMarbleRoom, true);
-      return updatedMarbleRoom;
     }
 
     if (room.gameId === 'stackstorm') {
@@ -1227,10 +1406,10 @@ class NinjaBackendService {
         dropsCount: 0,
       }));
       const stackStormMatch: StackStormMatchState = {
-        matchId: `ss_${upper}_${now}`,
+        matchId: `ss_${upper}_r${nextRound}_${now}`,
         mode: room.gameMode ?? 'coop',
         level: room.level,
-        seed: cfg.seed,
+        seed: cfg.seed + nextRound * 13,
         startedAt: now,
         targetHeightM: cfg.targetHeightM,
         twist: cfg.twist,
@@ -1248,20 +1427,24 @@ class NinjaBackendService {
         winnerId: null,
         bestHeightM: 0,
       };
-      const updatedStackRoom: GameRoom = {
+      return {
         ...room,
+        hostId,
+        hostUid: hostId,
         players: roomPlayers,
         status: 'playing',
+        rematch: null,
+        matchRound: nextRound,
         stackStormMatch,
         updatedAt: now,
       };
-      await this.updateRoom(updatedStackRoom, true);
-      return updatedStackRoom;
     }
 
     const cfg = generateProceduralLevel('bingo25', room.level);
     const participants = roomPlayers.map((p, idx) => {
-      const board = generateBingoBoard(hashSeed('bingo25', room.level, idx + 11) + (now % 1000));
+      const board = generateBingoBoard(
+        hashSeed('bingo25', room.level, idx + 11 + nextRound * 7) + (now % 1000)
+      );
       return {
         id: p.id,
         name: p.name,
@@ -1281,9 +1464,9 @@ class NinjaBackendService {
     const turnSec = Math.max(4, cfg.turnSeconds || 5);
 
     const matchState: BingoMatchState = {
-      matchId: `m_${upper}_${now}`,
+      matchId: `m_${upper}_r${nextRound}_${now}`,
       level: room.level,
-      seed: cfg.seed,
+      seed: cfg.seed + nextRound * 13,
       startedAt: now,
       twist: cfg.twist,
       turnSeconds: turnSec,
@@ -1308,15 +1491,84 @@ class NinjaBackendService {
       winnerId: null,
     };
 
-    const updated: GameRoom = {
+    return {
       ...room,
+      hostId,
+      hostUid: hostId,
       players: roomPlayers,
       status: 'playing',
+      rematch: null,
+      matchRound: nextRound,
       matchState,
       updatedAt: now,
     };
+  }
+
+  public async startRoomMatch(code: string): Promise<GameRoom | null> {
+    const upper = code.toUpperCase();
+    let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
+    try {
+      const snap = await get(ref(rtdb, `rooms/${upper}`));
+      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
+    } catch {
+      // ignore
+    }
+    const roomPlayers = sortRoomPlayersDeterministically(asArray(room?.players));
+    if (!room || roomPlayers.length < 2) return null;
+
+    const updated = this.buildFreshRoomWithMatch(room, roomPlayers, Math.max(1, room.matchRound ?? 1));
     await this.updateRoom(updated, true);
     return updated;
+  }
+
+  public async launchAcceptedRematch(
+    code: string,
+    expectedRequestId: string
+  ): Promise<GameRoom | null> {
+    const upper = code.trim().toUpperCase();
+    if (!upper || !expectedRequestId) return null;
+    try {
+      const txRes = await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
+        if (!cur || typeof cur !== 'object') return cur;
+        const normalized = normalizeRoomFromRtdb(cur);
+        if (!normalized || !normalized.rematch) return cur;
+        if (
+          normalized.rematch.requestId !== expectedRequestId ||
+          normalized.rematch.status !== 'pending'
+        ) {
+          return cur;
+        }
+        const connectedPlayers = normalized.players.filter(
+          (p) => p.connected !== false && !p.isBotControlled && !p.isBot
+        );
+        if (connectedPlayers.length < 2) {
+          return toRtdbRoomPayload({
+            ...normalized,
+            rematch: {
+              ...normalized.rematch,
+              status: 'rejected',
+              reason: 'left',
+              rejectedByName: 'Opponent',
+            },
+            updatedAt: Date.now(),
+          });
+        }
+        const allAccepted = connectedPlayers.every(
+          (p) => normalized.rematch?.responses?.[p.id] === 'accepted'
+        );
+        if (!allAccepted) return cur;
+
+        const nextRound = Math.max(1, normalized.matchRound ?? 1) + 1;
+        const freshRoom = this.buildFreshRoomWithMatch(normalized, connectedPlayers, nextRound);
+        return toRtdbRoomPayload(freshRoom);
+      });
+      if (!txRes.committed) return null;
+      const launched = normalizeRoomFromRtdb(txRes.snapshot.val());
+      if (launched) this.writeCacheRoom(launched);
+      return launched;
+    } catch {
+      return null;
+    }
   }
 
   public subscribeRoom(code: string, cb: (room: GameRoom | null) => void): () => void {
@@ -1336,9 +1588,18 @@ class NinjaBackendService {
           const room = normalizeRoomFromRtdb(snap.val());
           if (room) {
             this.writeCacheRoom(room);
+            const curUid = auth.currentUser?.uid;
+            if (curUid && (room.status === 'finished' || room.status === 'abandoned')) {
+              void setActiveRoomCodeInRtdb(curUid, null);
+              void armLobbyDisconnectInRtdb(room.code, curUid);
+            }
             cb(room);
           }
         } else {
+          const curUid = auth.currentUser?.uid;
+          if (curUid) {
+            void setActiveRoomCodeInRtdb(curUid, null);
+          }
           cb(null);
         }
       },

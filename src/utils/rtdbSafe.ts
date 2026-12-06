@@ -9,6 +9,7 @@ import {
   MarbleRushTwist,
   MonsoonLaneMatchState,
   MonsoonLaneTwist,
+  RoomRematchState,
   StackStormDropRecord,
   StackStormMatchState,
   StackStormMode,
@@ -266,5 +267,42 @@ export function normalizeMarbleRushMatch(raw: unknown): MarbleRushMatchState | u
     ),
     winnerId: typeof r.winnerId === 'string' && r.winnerId ? r.winnerId : null,
     status: (r.status as MarbleRushMatchState['status']) ?? 'active',
+  };
+}
+
+export function normalizeRematchState(raw: unknown): RoomRematchState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const requestId = typeof r.requestId === 'string' ? r.requestId : '';
+  const requestedByUid = typeof r.requestedByUid === 'string' ? r.requestedByUid : '';
+  if (!requestId || !requestedByUid) return null;
+
+  const statusRaw = r.status;
+  const status: RoomRematchState['status'] =
+    statusRaw === 'accepted' || statusRaw === 'rejected' ? statusRaw : 'pending';
+  const reasonRaw = r.reason;
+  const reason: RoomRematchState['reason'] =
+    reasonRaw === 'declined' || reasonRaw === 'left' || reasonRaw === 'timeout'
+      ? reasonRaw
+      : 'none';
+  const rawResponses = asRecord<string>(
+    r.responses as Record<string, string> | null | undefined
+  );
+  const responses: Record<string, 'accepted' | 'rejected'> = {};
+  for (const [uid, val] of Object.entries(rawResponses)) {
+    if (val === 'accepted' || val === 'rejected') {
+      responses[uid] = val;
+    }
+  }
+  return {
+    requestId,
+    requestedByUid,
+    requestedByName: String(r.requestedByName ?? 'Player'),
+    status,
+    reason,
+    rejectedByName: String(r.rejectedByName ?? ''),
+    responses,
+    createdAt: Number(r.createdAt ?? Date.now()) || Date.now(),
+    expiresAt: Number(r.expiresAt ?? Date.now() + 15_000) || Date.now() + 15_000,
   };
 }

@@ -9,7 +9,9 @@ import { AvatarId, GameRoom } from '../../types/game';
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
-import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
+import { getPlayerIdentity } from '../../utils/playerIdentity';
+import { BotAvatarIcon, BotBadge, BotTakeoverNoticePill } from '../../components/BotAvatarIcon';
+import { useRoomMatchLifecycle } from '../../hooks/useRoomMatchLifecycle';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
@@ -42,6 +44,7 @@ interface HudSnapshot {
     core: string;
     glow: string;
     isSelf: boolean;
+    isBotControlled?: boolean;
     teamName: 'GOLD' | 'EMERALD' | null;
   }>;
 }
@@ -95,6 +98,9 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   rivalMode,
   onExit,
   onSwitchRival,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onWinLevel,
   onTrialComplete,
   onProgressTick,
@@ -109,6 +115,15 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
   const isRoomMatch = Boolean(liveRoom?.code || initialRoom?.code);
   const effectiveRivalMode = isRoomMatch ? null : rivalMode;
+  const { sortedRoomPlayers, effectiveHostUid, botNotice } = useRoomMatchLifecycle(
+    isRoomMatch ? liveRoom : null,
+    progress.playerId
+  );
+  const effectiveHostUidRef = useRef<string>(effectiveHostUid);
+  effectiveHostUidRef.current = effectiveHostUid;
+  const lastRoomMatchIdRef = useRef<string | null>(
+    initialRoom?.glowTrailsMatch?.matchId ?? null
+  );
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<GlowOutcome | null>(null);
@@ -190,7 +205,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
     }
     if (!isRoomMatch || !liveRoom) return undefined;
 
-    const ordered = sortRoomPlayersDeterministically(liveRoom.players);
+    const ordered = sortedRoomPlayers;
     if (ordered.length === 0) return undefined;
 
     const mode = liveRoom.roomFormat === 'team_2v2' ? 'team' : 'ffa';
@@ -200,7 +215,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         id: p.id,
         name: identity.label,
         avatarId: p.avatarId,
-        isHuman: true,
+        isHuman: p.id === progress.playerId,
         isBot: false,
         colorIdx: identity.slotIndex % SPIRIT_PALETTES.length,
         colorHex: identity.colorHex,
@@ -209,20 +224,47 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         teamName: identity.teamName,
       };
     });
-  }, [isRoomMatch, liveRoom, progress.avatarId, progress.playerId, progress.playerName, rivalMode]);
+  }, [isRoomMatch, liveRoom, progress.avatarId, progress.playerId, progress.playerName, effectiveRivalMode, sortedRoomPlayers]);
+
+  // Keep engine bot-takeover flags & host authority synchronized whenever players disconnect/rejoin
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng || !isRoomMatch) return;
+    const botIds = new Set(
+      sortedRoomPlayers
+        .filter((p) => p.isBotControlled && p.id !== progress.playerId)
+        .map((p) => p.id)
+    );
+    eng.setRoomBotTakeoverState(botIds, effectiveHostUid === progress.playerId);
+  }, [effectiveHostUid, isRoomMatch, progress.playerId, sortedRoomPlayers]);
 
   // Publish live courtyard presence
   useEffect(() => {
     backend.publishPresence(progress, 'Glow Trails');
   }, [progress]);
 
-  // Subscribe to Room updates (15-20Hz spirit packets)
+  // Subscribe to Room updates (15-20Hz spirit packets + Rematch relaunch)
   useEffect(() => {
     if (!initialRoom?.code) return;
     const unsub = backend.subscribeRoom(initialRoom.code, (updated) => {
       if (!updated) return;
       setLiveRoom(updated);
       const match = updated.glowTrailsMatch;
+      if (
+        match &&
+        lastRoomMatchIdRef.current &&
+        match.matchId !== lastRoomMatchIdRef.current &&
+        updated.status === 'playing'
+      ) {
+        lastRoomMatchIdRef.current = match.matchId;
+        outcomeLockedRef.current = false;
+        setOutcome(null);
+        setRunSeed((s) => s + 1);
+        return;
+      }
+      if (match?.matchId) {
+        lastRoomMatchIdRef.current = match.matchId;
+      }
       const safePackets = asRecord(match?.packets);
       if (Object.keys(safePackets).length > 0 && engineRef.current) {
         engineRef.current.applyRemotePackets(safePackets);
@@ -328,7 +370,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       }
 
       const r = liveRoomRef.current;
-      if (r && r.hostId === progress.playerId && r.glowTrailsMatch) {
+      if (r && effectiveHostUidRef.current === progress.playerId && r.glowTrailsMatch) {
         backend
           .updateRoom({
             ...r,
@@ -396,6 +438,14 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
     );
 
     const ren = new GlowTrailsRenderer(levelCfg, eng.gridW, eng.gridH);
+    if (isRoomMatch) {
+      const botIds = new Set(
+        sortedRoomPlayers
+          .filter((p) => p.isBotControlled && p.id !== progress.playerId)
+          .map((p) => p.id)
+      );
+      eng.setRoomBotTakeoverState(botIds, effectiveHostUidRef.current === progress.playerId);
+    }
     engineRef.current = eng;
     rendererRef.current = ren;
 
@@ -472,23 +522,34 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
               core: pal.core,
               glow: pal.glow,
               isSelf: s.isHuman,
+              isBotControlled: Boolean(s.isBotControlled),
               teamName: s.teamName ?? null,
             };
           }),
         });
       }
 
-      // Throttled 9.5 Hz Multiplayer Room Packet Sync (8-10 Hz Spark plan budget)
+      // Throttled 8.5 Hz Multiplayer Room Packet Sync (self + host-driven bot takeover spirits)
       const currentRoom = liveRoomRef.current;
       if (
         currentRoom &&
         !eng.ended &&
+        currentRoom.status === 'playing' &&
         currentRoom.glowTrailsMatch &&
-        now - lastRoomSyncRef.current > 105
+        now - lastRoomSyncRef.current > 115
       ) {
         lastRoomSyncRef.current = now;
         const packet = eng.exportHumanPacket();
         backend.updateGlowPacket(currentRoom.code, progress.playerId, packet).catch(() => {});
+        if (effectiveHostUidRef.current === progress.playerId) {
+          for (const s of eng.spirits) {
+            if (s.isBotControlled && s.id !== progress.playerId) {
+              backend
+                .updateGlowPacket(currentRoom.code, s.id, eng.exportSpiritPacket(s))
+                .catch(() => {});
+            }
+          }
+        }
       }
 
       if (eng.ended && !outcomeLockedRef.current) {
@@ -670,11 +731,12 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         core: pal.core,
         glow: pal.glow,
         isSelf: p.id === progress.playerId,
+        isBotControlled: sortedRoomPlayers.some((rp) => rp.id === p.id && rp.isBotControlled),
         isTeammate: p.isTeammate,
         teamName: p.teamName,
       };
     });
-  }, [hud.leaderSlots, isRoomMatch, progress.playerId, roomParticipants]);
+  }, [hud.leaderSlots, isRoomMatch, progress.playerId, roomParticipants, sortedRoomPlayers]);
 
   const leadingTwo = displayedLeaderSlots.slice(0, 2);
   const leftSlot = leadingTwo[0] ?? {
@@ -696,6 +758,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
       className="fixed inset-0 z-[40] max-w-[430px] w-full mx-auto h-[100dvh] overflow-hidden select-none touch-none bg-[#090E17]"
       style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      <BotTakeoverNoticePill message={botNotice} />
       {/* Full-Bleed High-DPI Glow Trails Courtyard Canvas */}
       <canvas
         ref={canvasRef}
@@ -851,10 +914,15 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
                     : 'bg-slate-950/80 border-white/15 text-slate-200'
                 }`}
               >
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: slot.core }}
-                />
+                {slot.isBotControlled ? (
+                  <BotAvatarIcon className="w-3.5 h-3.5 shrink-0" accentColor={slot.core} />
+                ) : (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: slot.core }}
+                  />
+                )}
+                {slot.isBotControlled && <BotBadge />}
                 <span className="truncate max-w-[74px]">{slot.name}</span>
                 {slot.isSelf && (
                   <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight">
@@ -1025,6 +1093,7 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
           gameId="glowtrails"
           level={level}
           progress={progress}
+          room={isRoomMatch ? liveRoom : undefined}
           primaryActionLabel={
             trialContext
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
@@ -1058,6 +1127,9 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
               ? handleRetry
               : undefined
           }
+          onPlayVsBot={onPlayVsBot}
+          onCreateNewRoom={onCreateNewRoom}
+          onReturnToLobby={onReturnToLobby}
           onExitHome={onExit}
           exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />

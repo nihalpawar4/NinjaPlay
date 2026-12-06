@@ -6,6 +6,7 @@ import {
   GameRoom,
   PlayerProgress,
   RivalModeConfig,
+  RoomFormat,
   UpcomingWorldMeta,
 } from '../types/game';
 
@@ -18,6 +19,9 @@ export interface GameComponentProps {
   rivalMode?: RivalModeConfig | null;
   onExit: () => void;
   onSwitchRival?: () => void;
+  onPlayVsBot?: (gameId: GameId, level: number) => void;
+  onCreateNewRoom?: (gameId: GameId, level: number, roomFormat?: RoomFormat) => void;
+  onReturnToLobby?: (room: GameRoom) => void;
   onWinLevel: (result: {
     gameId: GameId;
     level: number;

@@ -131,6 +131,7 @@ export interface GlowSpirit {
   isHuman: boolean;
   isBot: boolean;
   isRemoteHuman: boolean;
+  isBotControlled?: boolean;
   colorIdx: number;
   colorHex?: string;
   accentHex?: string;
@@ -216,6 +217,7 @@ export class GlowTrailsEngine {
   private rng: () => number;
   private callbacks: GlowEngineCallbacks;
   public readonly isRoomMode: boolean;
+  public canSimulateBotTakeover = false;
   private botSkillFactor: number;
 
   constructor(
@@ -368,9 +370,20 @@ export class GlowTrailsEngine {
     this.spawnBurstSparks(spirit.x, spirit.y, palette.glow, 12);
   }
 
+  public setRoomBotTakeoverState(
+    botControlledIds: Set<string>,
+    isEffectiveHost: boolean
+  ): void {
+    this.canSimulateBotTakeover = isEffectiveHost;
+    for (const s of this.spirits) {
+      s.isBotControlled = botControlledIds.has(s.id);
+    }
+  }
+
   public applyRemotePackets(packets: Record<string, GlowSpiritPacket>): void {
     for (const s of this.spirits) {
       if (!s.isRemoteHuman) continue;
+      if (s.isBotControlled && this.canSimulateBotTakeover) continue;
       const pkt = packets[s.id];
       if (!pkt) continue;
       s.targetAngle = pkt.angle;
@@ -394,20 +407,23 @@ export class GlowTrailsEngine {
     }
   }
 
-  public exportHumanPacket(): GlowSpiritPacket {
-    const h = this.getHumanSpirit();
+  public exportSpiritPacket(s: GlowSpirit): GlowSpiritPacket {
     return {
-      playerId: h.id,
-      name: h.name,
-      avatarId: h.avatarId,
-      colorIdx: h.colorIdx,
-      x: Number(h.x.toFixed(2)),
-      y: Number(h.y.toFixed(2)),
-      angle: Number(h.angle.toFixed(3)),
-      dashing: h.dashTimer > 0,
-      territoryPct: h.territoryPct,
-      alive: h.alive,
+      playerId: s.id,
+      name: s.name,
+      avatarId: s.avatarId,
+      colorIdx: s.colorIdx,
+      x: Number(s.x.toFixed(2)),
+      y: Number(s.y.toFixed(2)),
+      angle: Number(s.angle.toFixed(3)),
+      dashing: s.dashTimer > 0,
+      territoryPct: s.territoryPct,
+      alive: s.alive,
     };
+  }
+
+  public exportHumanPacket(): GlowSpiritPacket {
+    return this.exportSpiritPacket(this.getHumanSpirit());
   }
 
   private paintHomeDisc(spirit: GlowSpirit, cx: number, cy: number, radius: number): void {
@@ -463,7 +479,7 @@ export class GlowTrailsEngine {
       if (spirit.speedPadTimer > 0) spirit.speedPadTimer = Math.max(0, spirit.speedPadTimer - clampedDt);
       if (spirit.killBoostTimer > 0) spirit.killBoostTimer = Math.max(0, spirit.killBoostTimer - clampedDt);
 
-      if (spirit.isBot) {
+      if (spirit.isBot || (spirit.isBotControlled && this.canSimulateBotTakeover)) {
         this.updateBotSteering(spirit, clampedDt);
       }
 

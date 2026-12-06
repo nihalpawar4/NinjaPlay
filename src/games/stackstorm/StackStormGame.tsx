@@ -14,7 +14,9 @@ import {
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
-import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
+import { getPlayerIdentity } from '../../utils/playerIdentity';
+import { BotAvatarIcon, BotBadge, BotTakeoverNoticePill } from '../../components/BotAvatarIcon';
+import { useRoomMatchLifecycle } from '../../hooks/useRoomMatchLifecycle';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
@@ -106,6 +108,7 @@ interface TurnPlayer {
   avatarId: AvatarId;
   isHuman: boolean;
   isBot: boolean;
+  isBotControlled?: boolean;
   colorHex?: string;
   accentHex?: string;
   isSelf?: boolean;
@@ -142,6 +145,9 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   rivalMode,
   onExit,
   onSwitchRival,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onWinLevel,
   onTrialComplete,
   onProgressTick,
@@ -167,6 +173,17 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
   const isRoomMatch = Boolean(initialRoom?.code || liveRoom?.code);
   const effectiveRivalMode = isRoomMatch ? null : rivalMode;
+  const { sortedRoomPlayers, effectiveHostUid, botNotice } = useRoomMatchLifecycle(
+    isRoomMatch ? liveRoom : null,
+    progress.playerId
+  );
+  const effectiveHostUidRef = useRef<string>(effectiveHostUid);
+  effectiveHostUidRef.current = effectiveHostUid;
+  const botVirtualHeightsRef = useRef<Map<string, number>>(new Map());
+  const lastBotScoreSyncRef = useRef<number>(0);
+  const lastRoomMatchIdRef = useRef<string | null>(
+    initialRoom?.stackStormMatch?.matchId ?? null
+  );
 
   const [mode, setMode] = useState<StackStormMode>(() => {
     if (initialRoom?.stackStormMatch?.mode) return initialRoom.stackStormMatch.mode;
@@ -184,11 +201,10 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
   const [rivalHeightM, setRivalHeightM] = useState<number>(0);
   const rivalHeightRef = useRef<number>(0);
 
-  // Match roster: strictly real joined players in rooms (ZERO bots)
+  // Match roster: strictly real joined players in rooms (ZERO bots, preserving takeover state)
   const turnPlayers: TurnPlayer[] = useMemo(() => {
     if (isRoomMatch && liveRoom) {
       const roomMode = liveRoom.roomFormat === 'team_2v2' ? 'team_2v2' : 'ffa';
-      const sortedRoomPlayers = sortRoomPlayersDeterministically(asArray(liveRoom.players));
       const roomParticipants = asArray(liveRoom.stackStormMatch?.participants).filter(
         (p) => !p.isBot
       );
@@ -201,8 +217,9 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                 id: rp.id,
                 name: pMatch?.name ?? rp.name,
                 avatarId: pMatch?.avatarId ?? rp.avatarId,
-                isHuman: true,
+                isHuman: !rp.isBotControlled,
                 isBot: false,
+                isBotControlled: Boolean(rp.isBotControlled),
               };
             })
           : roomParticipants.map((p) => ({
@@ -211,6 +228,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
               avatarId: p.avatarId,
               isHuman: true,
               isBot: false,
+              isBotControlled: false,
             }));
 
       const identityRoster =
@@ -270,7 +288,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       },
       ...challengerPicks,
     ];
-  }, [isRoomMatch, liveRoom, mode, progress.avatarId, progress.playerId, progress.playerName, levelCfg.botCount]);
+  }, [isRoomMatch, liveRoom, mode, progress.avatarId, progress.playerId, progress.playerName, levelCfg.botCount, sortedRoomPlayers]);
 
   // Gameplay turn & interactive aiming state
   const [runSeed, setRunSeed] = useState(1);
@@ -421,7 +439,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
         onProgressTick?.('matches', 1, meta.gemsEarned, matchId);
       }
 
-      if (isRoomMatch && liveRoom && liveRoom.hostId === progress.playerId) {
+      if (isRoomMatch && liveRoom && effectiveHostUidRef.current === progress.playerId) {
         const nextMatchState = liveRoom.stackStormMatch
           ? {
               ...liveRoom.stackStormMatch,
@@ -563,6 +581,33 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           backend
             .updateStackHeightScore(curRoom.code, progress.playerId, t.currentHeightM)
             .catch(() => {});
+        }
+        // Host-driven 3 Hz fair tower height simulation for disconnected isBotControlled players
+        if (
+          isRoomMatchRef.current &&
+          curRoom?.code &&
+          curRoom.status === 'playing' &&
+          !outcomeLockedRef.current &&
+          !pausedRef.current &&
+          effectiveHostUidRef.current === progress.playerId &&
+          now - lastBotScoreSyncRef.current > 320
+        ) {
+          lastBotScoreSyncRef.current = now;
+          const roomPlayersNow = asArray(curRoom.players);
+          const roomScoresNow = asRecord<number>(curRoom.stackStormMatch?.scores);
+          for (const rp of roomPlayersNow) {
+            if (!rp.isBotControlled || rp.id === progress.playerId) continue;
+            const prevBotH =
+              botVirtualHeightsRef.current.get(rp.id) ?? Number(roomScoresNow[rp.id] ?? 0);
+            const botCap = Number((levelCfg.targetHeightM * 0.92).toFixed(2));
+            const phase = ((now / 1000 + rp.id.charCodeAt(0)) % 9);
+            const wobbleDelta = phase > 7.4 ? -0.04 : 0.032;
+            const nextBotH = Number(
+              Math.max(0.2, Math.min(botCap, prevBotH + wobbleDelta)).toFixed(2)
+            );
+            botVirtualHeightsRef.current.set(rp.id, nextBotH);
+            void backend.updateStackHeightScore(curRoom.code, rp.id, nextBotH);
+          }
         }
       }
 
@@ -720,12 +765,14 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     ]
   );
 
-  // Handle solo challenger turn seamlessly in Co-op / Versus (disabled inside multiplayer rooms)
+  // Handle solo challenger turn OR host-driven Bot Takeover turn for disconnected room players
   useEffect(() => {
-    if (isRoomMatch) return;
     if (outcome || isSettlingDrop || showHowToPlay) return;
     if (pieceIndex >= levelCfg.pieceSequence.length) return;
-    if (!activePlayer || !activePlayer.isBot) return;
+    const isBotTurn = Boolean(activePlayer && (activePlayer.isBot || activePlayer.isBotControlled));
+    if (!activePlayer || !isBotTurn) return;
+    // In a live multiplayer room, ONLY effectiveHostUid executes bot takeover drops
+    if (isRoomMatch && liveRoom && effectiveHostUid !== progress.playerId) return;
 
     const pieceId = levelCfg.pieceSequence[pieceIndex];
     const delayMs = 780 + Math.round(Math.random() * 350);
@@ -747,6 +794,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
     };
   }, [
     activePlayer,
+    effectiveHostUid,
     executePieceDrop,
     isRoomMatch,
     isSettlingDrop,
@@ -766,6 +814,21 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       setLiveRoom(updated);
       const match = updated.stackStormMatch;
       if (!match) return;
+
+      if (
+        lastRoomMatchIdRef.current &&
+        match.matchId !== lastRoomMatchIdRef.current &&
+        updated.status === 'playing'
+      ) {
+        lastRoomMatchIdRef.current = match.matchId;
+        outcomeLockedRef.current = false;
+        appliedRoomDropIdsRef.current.clear();
+        botVirtualHeightsRef.current.clear();
+        lastSyncedHeightRef.current = -1;
+        setRunSeed((s) => s + 1);
+        return;
+      }
+      lastRoomMatchIdRef.current = match.matchId;
 
       for (const dropRec of asArray(match.drops)) {
         if (appliedRoomDropIdsRef.current.has(dropRec.id)) continue;
@@ -978,6 +1041,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       }`}
       style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      <BotTakeoverNoticePill message={botNotice} />
       {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
       {/* Top Beveled Header HUD matching reference screenshot */}
       <header
@@ -1020,8 +1084,12 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                     borderWidth: isActive ? 2 : 1.5,
                   }}
                 >
-                  <div className="w-full h-full rounded-[9px] overflow-hidden bg-slate-900">
-                    <AvatarSvg avatarId={tp.avatarId} />
+                  <div className="w-full h-full rounded-[9px] overflow-hidden bg-slate-900 flex items-center justify-center">
+                    {tp.isBotControlled ? (
+                      <BotAvatarIcon className="w-8 h-8" accentColor={tp.colorHex} />
+                    ) : (
+                      <AvatarSvg avatarId={tp.avatarId} />
+                    )}
                   </div>
                 </div>
                 {tp.colorHex && (
@@ -1036,17 +1104,21 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                     style={{ backgroundColor: tp.colorHex ?? '#F59E0B' }}
                   >
                     <span className="block font-display text-[8px] font-black uppercase tracking-wider text-[#17120A] whitespace-nowrap">
-                      {isHumanTurnBadge ? 'YOUR TURN' : tp.name}
+                      {isHumanTurnBadge ? 'YOUR TURN' : `${tp.isBotControlled ? 'BOT • ' : ''}${tp.name}`}
                     </span>
                   </div>
                 ) : (
-                  tp.isSelf &&
-                  isRoomMatch && (
-                    <div className="absolute -bottom-2 px-1 py-[0.5px] rounded bg-[#D4AF37] border border-[#FFF3B0]">
-                      <span className="block font-display text-[7px] font-black uppercase tracking-wider text-[#17120A]">
-                        YOU
-                      </span>
-                    </div>
+                  tp.isBotControlled ? (
+                    <BotBadge className="absolute -bottom-2" />
+                  ) : (
+                    tp.isSelf &&
+                    isRoomMatch && (
+                      <div className="absolute -bottom-2 px-1 py-[0.5px] rounded bg-[#D4AF37] border border-[#FFF3B0]">
+                        <span className="block font-display text-[7px] font-black uppercase tracking-wider text-[#17120A]">
+                          YOU
+                        </span>
+                      </div>
+                    )
                   )
                 )}
               </div>
@@ -1165,10 +1237,15 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                   : 'bg-[#0B111E]/88 border-slate-700/80 text-slate-200'
               }`}
             >
-              <span
-                className="w-2 h-2 rounded-full shrink-0"
-                style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
-              />
+              {rp.isBotControlled ? (
+                <BotAvatarIcon className="w-3.5 h-3.5 shrink-0" accentColor={rp.colorHex} />
+              ) : (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
+                />
+              )}
+              {rp.isBotControlled && <BotBadge />}
               <span className="truncate max-w-[70px] uppercase tracking-wider">{rp.name}</span>
               {rp.isSelf && (
                 <span className="px-1 rounded bg-[#D4AF37] text-[#17120A] text-[8px] font-black leading-tight">
@@ -1252,10 +1329,15 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
                     className="ml-1.5 px-2 py-0.5 rounded-full bg-[#0B111E]/92 border flex items-center gap-1 whitespace-nowrap"
                     style={{ borderColor: rp.colorHex ?? '#FBBF24' }}
                   >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
-                    />
+                    {rp.isBotControlled ? (
+                      <BotAvatarIcon className="w-3 h-3 shrink-0" accentColor={rp.colorHex} />
+                    ) : (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: rp.colorHex ?? '#FBBF24' }}
+                      />
+                    )}
+                    {rp.isBotControlled && <BotBadge />}
                     <span className="text-[10px] font-bold uppercase tracking-wider text-slate-100">
                       {rp.name}
                     </span>
@@ -1536,6 +1618,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
           gameId="stackstorm"
           level={level}
           progress={progress}
+          room={isRoomMatch ? liveRoom : undefined}
           primaryActionLabel={
             trialContext
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
@@ -1569,6 +1652,9 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
               ? handleRetry
               : undefined
           }
+          onPlayVsBot={onPlayVsBot}
+          onCreateNewRoom={onCreateNewRoom}
+          onReturnToLobby={onReturnToLobby}
           onExitHome={onExit}
           exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />

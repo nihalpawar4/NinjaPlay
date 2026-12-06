@@ -358,9 +358,10 @@ export class MonsoonLaneRenderer {
     engine.ghosts.forEach((g) => {
       if (g.y > camY + viewH + 100 || g.y < camY - 120) return;
       const supportY = engine.findSupportYBelow(g.x, g.y);
+      const baseLabel = g.isBotControlled ? `BOT • ${g.name}` : g.name;
       const displayLabel = g.teamName
-        ? `${g.name} • ${g.teamName === 'GOLD' ? 'G' : 'E'}${g.isTeammate ? ' ALLY' : ''}`
-        : g.name;
+        ? `${baseLabel} • ${g.teamName === 'GOLD' ? 'G' : 'E'}${g.isTeammate ? ' ALLY' : ''}`
+        : baseLabel;
       if (g.spriteSrc) {
         this.drawCustomGhostCharacter(
           ctx,

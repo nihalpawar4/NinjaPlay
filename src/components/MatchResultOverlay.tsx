@@ -1,11 +1,15 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { GameId, PlayerProgress } from '../types/game';
+import { GameId, GameRoom, PlayerProgress, RoomFormat } from '../types/game';
 import { GemIcon, TrophyIcon } from '../assets/svg/Icons';
 import { ChestIcon, NinjaPlayLogo } from '../assets/svg/BrandAndIcons';
 import { RollingCounter } from './RollingCounter';
 import { GemsPill } from './HudChrome';
 import { useFlyingGems } from './FlyingGemsOverlay';
+import { backend } from '../services/backend';
+import { getServerNow } from '../services/presenceService';
+import { asArray } from '../utils/rtdbSafe';
+import { getEffectiveHostUid, sortRoomPlayersDeterministically } from '../utils/playerIdentity';
 import { sfx } from '../utils/sfx';
 
 export interface MatchResultOverlayProps {
@@ -20,10 +24,14 @@ export interface MatchResultOverlayProps {
   gameId?: GameId;
   level?: number;
   progress: PlayerProgress;
+  room?: GameRoom | null;
   primaryActionLabel: string;
   onPrimaryAction: () => void;
   secondaryActionLabel?: string;
   onSecondaryAction?: () => void;
+  onPlayVsBot?: (gameId: GameId, level: number) => void;
+  onCreateNewRoom?: (gameId: GameId, level: number, roomFormat?: RoomFormat) => void;
+  onReturnToLobby?: (room: GameRoom) => void;
   onExitHome: () => void;
   exitHomeLabel?: string;
 }
@@ -131,16 +139,157 @@ export const MatchResultOverlay: React.FC<MatchResultOverlayProps> = ({
   gameId,
   level,
   progress,
+  room,
   primaryActionLabel,
   onPrimaryAction,
   secondaryActionLabel,
   onSecondaryAction,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onExitHome,
   exitHomeLabel = 'WORLD MAP',
 }) => {
   const { triggerGemFlight, clearPendingDelta } = useFlyingGems();
   const gemPillRef = useRef<HTMLDivElement | null>(null);
   const flightTriggeredRef = useRef(false);
+  const launchingRematchIdRef = useRef<string | null>(null);
+  const [rematchBusy, setRematchBusy] = useState(false);
+  const [localOpponentGoneFallback, setLocalOpponentGoneFallback] = useState(false);
+  const [nowMs, setNowMs] = useState(() => getServerNow());
+
+  const isMultiplayerRoom = Boolean(room?.code);
+  const rematch = isMultiplayerRoom ? room?.rematch ?? null : null;
+  const sortedRoomPlayers = useMemo(
+    () => (room ? sortRoomPlayersDeterministically(asArray(room.players)) : []),
+    [room]
+  );
+  const connectedHumans = useMemo(
+    () =>
+      sortedRoomPlayers.filter(
+        (p) => p.connected !== false && !p.isBotControlled && !p.isBot
+      ),
+    [sortedRoomPlayers]
+  );
+  const effectiveHostUid = useMemo(
+    () => getEffectiveHostUid(sortedRoomPlayers),
+    [sortedRoomPlayers]
+  );
+  const myRematchResponse = rematch?.responses?.[progress.playerId];
+  const acceptedHumanCount = useMemo(() => {
+    if (!rematch) return 0;
+    return connectedHumans.filter((p) => rematch.responses?.[p.id] === 'accepted').length;
+  }, [connectedHumans, rematch]);
+
+  useEffect(() => {
+    if (!rematch || rematch.status !== 'pending' || !room?.code) return;
+    setNowMs(getServerNow());
+    const id = window.setInterval(() => {
+      const t = getServerNow();
+      setNowMs(t);
+      if (t >= rematch.expiresAt) {
+        window.clearInterval(id);
+        void backend.respondToRematch(
+          room.code,
+          progress.playerId,
+          progress.playerName,
+          'rejected',
+          'timeout'
+        );
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [progress.playerId, progress.playerName, rematch, room?.code]);
+
+  useEffect(() => {
+    if (!room?.code || !rematch || rematch.status !== 'pending') return;
+    if (connectedHumans.length < 2) return;
+    const allAccepted = connectedHumans.every(
+      (p) => rematch.responses?.[p.id] === 'accepted'
+    );
+    if (!allAccepted) return;
+    if (progress.playerId !== effectiveHostUid) return;
+    if (launchingRematchIdRef.current === rematch.requestId) return;
+    launchingRematchIdRef.current = rematch.requestId;
+    void backend.launchAcceptedRematch(room.code, rematch.requestId);
+  }, [connectedHumans, effectiveHostUid, progress.playerId, rematch, room?.code]);
+
+  const handleRequestRematch = async () => {
+    if (!room?.code || rematchBusy) return;
+    sfx.click();
+    if (connectedHumans.filter((p) => p.id !== progress.playerId).length === 0) {
+      setLocalOpponentGoneFallback(true);
+      return;
+    }
+    setRematchBusy(true);
+    try {
+      await backend.requestRematch(room.code, {
+        uid: progress.playerId,
+        name: progress.playerName,
+      });
+    } finally {
+      setRematchBusy(false);
+    }
+  };
+
+  const handleAcceptRematch = async () => {
+    if (!room?.code || !rematch || rematchBusy) return;
+    sfx.reward();
+    setRematchBusy(true);
+    try {
+      await backend.respondToRematch(
+        room.code,
+        progress.playerId,
+        progress.playerName,
+        'accepted'
+      );
+      if (connectedHumans.length >= 2) {
+        const othersAccepted = connectedHumans
+          .filter((p) => p.id !== progress.playerId)
+          .every((p) => rematch.responses?.[p.id] === 'accepted');
+        if (othersAccepted) {
+          void backend.launchAcceptedRematch(room.code, rematch.requestId);
+        }
+      }
+    } finally {
+      setRematchBusy(false);
+    }
+  };
+
+  const handleDeclineRematch = async () => {
+    if (!room?.code || rematchBusy) return;
+    sfx.click();
+    setRematchBusy(true);
+    try {
+      await backend.respondToRematch(
+        room.code,
+        progress.playerId,
+        progress.playerName,
+        'rejected',
+        'declined'
+      );
+    } finally {
+      setRematchBusy(false);
+    }
+  };
+
+  const handleCancelPendingRematch = async () => {
+    if (!room?.code || rematchBusy) return;
+    sfx.click();
+    setRematchBusy(true);
+    try {
+      await backend.cancelRematch(room.code, progress.playerId, progress.playerName, false);
+    } finally {
+      setRematchBusy(false);
+    }
+  };
+
+  const leaveCleanlyWithPendingCheck = () => {
+    clearPendingDelta();
+    if (room?.code && rematch?.status === 'pending') {
+      void backend.cancelRematch(room.code, progress.playerId, progress.playerName, true);
+    }
+  };
 
   const launchGemFlightNow = () => {
     if (flightTriggeredRef.current || gemsEarned <= 0) return;
@@ -421,50 +570,276 @@ export const MatchResultOverlay: React.FC<MatchResultOverlayProps> = ({
         className="relative z-20 shrink-0 w-full space-y-2.5 anim-spatial-title"
         style={{ animationDelay: '300ms' }}
       >
-        <div className="cta-aura-wrap">
-          <button
-            type="button"
-            onClick={() => {
-              sfx.click();
-              clearPendingDelta();
-              onPrimaryAction();
-            }}
-            className="btn-gold-glow w-full py-3.5 rounded-2xl text-2xl tracking-wider"
-          >
-            {primaryActionLabel}
-          </button>
-        </div>
+        {isMultiplayerRoom && room ? (
+          (() => {
+            const effectiveGameId: GameId = gameId ?? room.gameId;
+            const effectiveLevel = Math.max(1, level ?? room.level ?? 1);
+            const showRejectedPanel =
+              localOpponentGoneFallback || rematch?.status === 'rejected';
 
-        <div
-          className={`grid gap-2.5 ${
-            secondaryActionLabel && onSecondaryAction ? 'grid-cols-2' : 'grid-cols-1'
-          }`}
-        >
-          {secondaryActionLabel && onSecondaryAction && (
-            <button
-              type="button"
-              onClick={() => {
-                sfx.click();
-                clearPendingDelta();
-                onSecondaryAction();
-              }}
-              className="py-3 rounded-2xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704,0_8px_20px_rgba(0,0,0,0.6)] active:translate-y-0.5 hover:border-amber-300 transition"
+            if (showRejectedPanel) {
+              const rejectReason = localOpponentGoneFallback
+                ? 'left'
+                : rematch?.reason ?? 'declined';
+              const rejectedBy = localOpponentGoneFallback
+                ? 'Opponent'
+                : rematch?.rejectedByName || 'Opponent';
+              const rejectTitle =
+                rejectReason === 'timeout'
+                  ? 'REMATCH REQUEST EXPIRED'
+                  : 'REMATCH DECLINED';
+              const rejectSubtitle =
+                rejectReason === 'left'
+                  ? `${rejectedBy} left the match`
+                  : rejectReason === 'timeout'
+                  ? 'Keep your streak going — play another round right away.'
+                  : `${rejectedBy} declined • Keep your streak going!`;
+
+              return (
+                <div className="space-y-2">
+                  <div className="rounded-2xl bg-[#0D131F]/95 border border-[#C6933E]/65 px-4 py-2.5 text-center shadow-lg">
+                    <p className="font-display font-black text-xl tracking-wider text-embossed-gold uppercase leading-tight">
+                      {rejectTitle}
+                    </p>
+                    <p className="mt-0.5 text-xs font-bold text-slate-300">
+                      {rejectSubtitle}
+                    </p>
+                  </div>
+
+                  <div className="cta-aura-wrap">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sfx.click();
+                        clearPendingDelta();
+                        void backend.leaveRoom(room.code, progress.playerId);
+                        if (onPlayVsBot) {
+                          onPlayVsBot(effectiveGameId, effectiveLevel);
+                        } else {
+                          onExitHome();
+                        }
+                      }}
+                      className="btn-gold-glow w-full py-3 rounded-2xl text-xl tracking-wider"
+                    >
+                      PLAY VS BOT
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      clearPendingDelta();
+                      void backend.leaveRoom(room.code, progress.playerId);
+                      if (onCreateNewRoom) {
+                        onCreateNewRoom(effectiveGameId, effectiveLevel, room.roomFormat);
+                      } else {
+                        onExitHome();
+                      }
+                    }}
+                    className="w-full py-2.5 rounded-2xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704] hover:border-amber-300 transition"
+                  >
+                    NEW ROOM &bull; INVITE
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      leaveCleanlyWithPendingCheck();
+                      void backend.dismissActiveRoomRejoin(progress.playerId);
+                      onExitHome();
+                    }}
+                    className="w-full py-2 rounded-xl text-xs font-extrabold tracking-widest uppercase text-slate-300 bg-[#0D121D]/90 border border-white/10 hover:text-amber-200 hover:border-[#C6933E]/50 transition"
+                  >
+                    HOME
+                  </button>
+                </div>
+              );
+            }
+
+            if (rematch?.status === 'pending') {
+              const remMs = Math.max(0, rematch.expiresAt - nowMs);
+              const remSec = Math.max(0, Math.ceil(remMs / 1000));
+              const pct = Math.max(0, Math.min(100, Math.round((remMs / 15_000) * 100)));
+              const isWaiting =
+                rematch.requestedByUid === progress.playerId ||
+                myRematchResponse === 'accepted';
+
+              return (
+                <div className="space-y-2">
+                  <div className="rounded-2xl bg-[#0C121D]/96 border border-[#C6933E]/75 px-4 py-3 shadow-xl space-y-2">
+                    <div className="text-center">
+                      <p className="font-display font-black text-base tracking-wider text-[#FDE68A] uppercase">
+                        {isWaiting ? 'WAITING FOR REMATCH' : 'REMATCH REQUEST'}
+                      </p>
+                      <p className="text-xs font-bold text-slate-200 mt-0.5">
+                        {isWaiting
+                          ? connectedHumans.length > 2
+                            ? `Waiting for players (${acceptedHumanCount}/${connectedHumans.length} accepted)...`
+                            : 'Waiting for opponent to accept...'
+                          : `${rematch.requestedByName.toUpperCase()} WANTS A REMATCH!`}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 h-2 rounded-full bg-slate-900 border border-[#C6933E]/40 overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-200"
+                          style={{
+                            width: `${pct}%`,
+                            background: 'linear-gradient(90deg, #9C712E, #F6D365)',
+                          }}
+                        />
+                      </div>
+                      <span className="text-[11px] font-black tabular-nums text-amber-200 w-7 text-right">
+                        {remSec}s
+                      </span>
+                    </div>
+
+                    {isWaiting ? (
+                      <div className="grid grid-cols-2 gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={rematchBusy}
+                          onClick={handleCancelPendingRematch}
+                          className="py-2 rounded-xl font-display font-black text-sm tracking-wider text-slate-200 uppercase bg-[#182030] border border-white/15 hover:border-amber-300/50 transition"
+                        >
+                          CANCEL
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sfx.click();
+                            leaveCleanlyWithPendingCheck();
+                            if (onReturnToLobby) {
+                              onReturnToLobby(room);
+                            } else {
+                              onExitHome();
+                            }
+                          }}
+                          className="py-2 rounded-xl font-display font-black text-sm tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] to-[#18120B] border border-[#C6933E]/65 hover:border-amber-300 transition"
+                        >
+                          BACK TO LOBBY
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={rematchBusy}
+                          onClick={handleAcceptRematch}
+                          className="btn-gold-glow py-2.5 rounded-xl text-base tracking-wider uppercase"
+                        >
+                          ACCEPT
+                        </button>
+                        <button
+                          type="button"
+                          disabled={rematchBusy}
+                          onClick={handleDeclineRematch}
+                          className="py-2.5 rounded-xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704] hover:border-amber-300 transition"
+                        >
+                          DECLINE
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div className="space-y-2.5">
+                <div className="cta-aura-wrap">
+                  <button
+                    type="button"
+                    disabled={rematchBusy}
+                    onClick={handleRequestRematch}
+                    className="btn-gold-glow w-full py-3.5 rounded-2xl text-2xl tracking-wider"
+                  >
+                    REMATCH
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      leaveCleanlyWithPendingCheck();
+                      if (onReturnToLobby) {
+                        onReturnToLobby(room);
+                      } else {
+                        onExitHome();
+                      }
+                    }}
+                    className="py-3 rounded-2xl font-display font-black text-sm tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704,0_8px_20px_rgba(0,0,0,0.6)] active:translate-y-0.5 hover:border-amber-300 transition"
+                  >
+                    BACK TO LOBBY
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sfx.click();
+                      leaveCleanlyWithPendingCheck();
+                      onExitHome();
+                    }}
+                    className="py-3 rounded-2xl font-display font-black text-sm tracking-wider text-slate-200 uppercase bg-[#0E1420]/95 border border-white/15 hover:border-amber-300/50 transition"
+                  >
+                    EXIT HOME
+                  </button>
+                </div>
+              </div>
+            );
+          })()
+        ) : (
+          <>
+            <div className="cta-aura-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  clearPendingDelta();
+                  onPrimaryAction();
+                }}
+                className="btn-gold-glow w-full py-3.5 rounded-2xl text-2xl tracking-wider"
+              >
+                {primaryActionLabel}
+              </button>
+            </div>
+
+            <div
+              className={`grid gap-2.5 ${
+                secondaryActionLabel && onSecondaryAction ? 'grid-cols-2' : 'grid-cols-1'
+              }`}
             >
-              {secondaryActionLabel}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              sfx.click();
-              clearPendingDelta();
-              onExitHome();
-            }}
-            className="py-3 rounded-2xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704,0_8px_20px_rgba(0,0,0,0.6)] active:translate-y-0.5 hover:border-amber-300 transition"
-          >
-            {exitHomeLabel}
-          </button>
-        </div>
+              {secondaryActionLabel && onSecondaryAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sfx.click();
+                    clearPendingDelta();
+                    onSecondaryAction();
+                  }}
+                  className="py-3 rounded-2xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704,0_8px_20px_rgba(0,0,0,0.6)] active:translate-y-0.5 hover:border-amber-300 transition"
+                >
+                  {secondaryActionLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  clearPendingDelta();
+                  onExitHome();
+                }}
+                className="py-3 rounded-2xl font-display font-black text-base tracking-wider text-amber-100 uppercase bg-gradient-to-b from-[#3A2B1D] via-[#231A11] to-[#120D08] border border-[#C6933E]/65 shadow-[0_4px_0_#0A0704,0_8px_20px_rgba(0,0,0,0.6)] active:translate-y-0.5 hover:border-amber-300 transition"
+              >
+                {exitHomeLabel}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

@@ -9,6 +9,8 @@ import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord } from '../../utils/rtdbSafe';
 import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
+import { BotAvatarIcon, BotBadge, BotTakeoverNoticePill } from '../../components/BotAvatarIcon';
+import { useRoomMatchLifecycle } from '../../hooks/useRoomMatchLifecycle';
 import { sfx } from '../../utils/sfx';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../components/HudChrome';
@@ -31,6 +33,7 @@ interface RoomRunnerHud {
   colorHex: string;
   isSelf: boolean;
   isTeammate: boolean;
+  isBotControlled?: boolean;
   teamName: 'GOLD' | 'EMERALD' | null;
   progressPct: number;
   kitesRescued: number;
@@ -117,6 +120,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   rivalMode,
   onExit,
   onSwitchRival,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onWinLevel,
   onTrialComplete,
   onProgressTick,
@@ -134,11 +140,15 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
   const [liveRoom, setLiveRoom] = useState<GameRoom | null>(initialRoom ?? null);
   const isRoomMatch = Boolean(initialRoom?.code || liveRoom?.code);
   const effectiveRivalMode = isRoomMatch ? null : rivalMode;
-
-  const sortedRoomPlayers = useMemo(() => {
-    if (!isRoomMatch || !liveRoom) return [];
-    return sortRoomPlayersDeterministically(asArray(liveRoom.players));
-  }, [isRoomMatch, liveRoom]);
+  const { sortedRoomPlayers, effectiveHostUid, botNotice } = useRoomMatchLifecycle(
+    isRoomMatch ? liveRoom : null,
+    activeProgress.playerId
+  );
+  const effectiveHostUidRef = useRef<string>(effectiveHostUid);
+  effectiveHostUidRef.current = effectiveHostUid;
+  const lastRoomMatchIdRef = useRef<string | null>(
+    initialRoom?.monsoonLaneMatch?.matchId ?? null
+  );
 
   const [runSeed, setRunSeed] = useState(1);
   const [outcome, setOutcome] = useState<MonsoonOutcome | null>(null);
@@ -199,7 +209,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
     rendererRef.current?.preloadPet(equippedPet);
   }, [equippedPet]);
 
-  // Sync deterministic real-player roster into engine whenever room updates (zero bots)
+  // Sync deterministic real-player roster into engine whenever room updates (zero bots, preserves takeover)
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng || !isRoomMatch || !liveRoom) return;
@@ -215,6 +225,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         accentHex: idMeta.accentHex,
         isTeammate: idMeta.isTeammate,
         teamName: idMeta.teamName,
+        isBotControlled: Boolean(p.isBotControlled),
       };
     });
     const selfMeta = getPlayerIdentity(
@@ -223,26 +234,46 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       sortedRoomPlayers,
       roomMode
     );
-    eng.setRoomRoster(roster, activeProgress.playerId, {
-      colorHex: selfMeta.colorHex,
-      accentHex: selfMeta.accentHex,
-      label: selfMeta.label,
-      teamName: selfMeta.teamName,
-    });
-  }, [activeProgress.playerId, isRoomMatch, liveRoom, sortedRoomPlayers, runSeed]);
+    eng.setRoomRoster(
+      roster,
+      activeProgress.playerId,
+      {
+        colorHex: selfMeta.colorHex,
+        accentHex: selfMeta.accentHex,
+        label: selfMeta.label,
+        teamName: selfMeta.teamName,
+      },
+      effectiveHostUid === activeProgress.playerId
+    );
+  }, [activeProgress.playerId, effectiveHostUid, isRoomMatch, liveRoom, sortedRoomPlayers, runSeed]);
 
   // Publish courtyard presence cleanly
   useEffect(() => {
     backend.publishPresence(activeProgress, 'Monsoon Lane');
   }, [activeProgress]);
 
-  // Subscribe to Room updates (8-10 Hz multiplayer rival ghosts + 2v2 team win detection)
+  // Subscribe to Room updates (8-10 Hz multiplayer ghosts + 2v2 team win + Rematch relaunch)
   useEffect(() => {
     if (!initialRoom?.code) return;
     const unsub = backend.subscribeRoom(initialRoom.code, (updated) => {
       if (!updated) return;
       setLiveRoom(updated);
       const match = updated.monsoonLaneMatch;
+      if (
+        match &&
+        lastRoomMatchIdRef.current &&
+        match.matchId !== lastRoomMatchIdRef.current &&
+        updated.status === 'playing'
+      ) {
+        lastRoomMatchIdRef.current = match.matchId;
+        outcomeLockedRef.current = false;
+        setOutcome(null);
+        setRunSeed((s) => s + 1);
+        return;
+      }
+      if (match?.matchId) {
+        lastRoomMatchIdRef.current = match.matchId;
+      }
       const safePackets = asRecord(match?.packets);
       if (Object.keys(safePackets).length > 0 && engineRef.current) {
         engineRef.current.applyRemotePackets(safePackets, activeProgress.playerId);
@@ -361,7 +392,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       }
 
       const r = liveRoomRef.current;
-      if (r && r.monsoonLaneMatch && (won || r.hostId === activeProgress.playerId)) {
+      if (r && r.monsoonLaneMatch && (won || effectiveHostUidRef.current === activeProgress.playerId)) {
         backend
           .updateRoom({
             ...r,
@@ -447,6 +478,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           accentHex: idMeta.accentHex,
           isTeammate: idMeta.isTeammate,
           teamName: idMeta.teamName,
+          isBotControlled: Boolean(p.isBotControlled),
         };
       });
       const selfMeta = getPlayerIdentity(
@@ -455,12 +487,17 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         ordered,
         roomModeNow
       );
-      eng.setRoomRoster(roster, activeProgress.playerId, {
-        colorHex: selfMeta.colorHex,
-        accentHex: selfMeta.accentHex,
-        label: selfMeta.label,
-        teamName: selfMeta.teamName,
-      });
+      eng.setRoomRoster(
+        roster,
+        activeProgress.playerId,
+        {
+          colorHex: selfMeta.colorHex,
+          accentHex: selfMeta.accentHex,
+          label: selfMeta.label,
+          teamName: selfMeta.teamName,
+        },
+        effectiveHostUidRef.current === activeProgress.playerId
+      );
     }
 
     const ren = new MonsoonLaneRenderer(equippedHeroRef.current, activeProgress.equippedPet);
@@ -528,6 +565,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                 colorHex: idMeta.colorHex,
                 isSelf: idMeta.isSelf,
                 isTeammate: idMeta.isTeammate,
+                isBotControlled: idMeta.isBotControlled,
                 teamName: idMeta.teamName,
                 progressPct: Math.min(100, Math.max(0, Math.round(pct))),
                 kitesRescued: kites,
@@ -551,8 +589,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       if (
         currentRoom &&
         !eng.ended &&
+        currentRoom.status === 'playing' &&
         currentRoom.monsoonLaneMatch &&
-        now - lastRoomSyncRef.current > 105
+        now - lastRoomSyncRef.current > 115
       ) {
         lastRoomSyncRef.current = now;
         const pkt = eng.exportPacket(
@@ -562,6 +601,27 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           activeProgress.avatarId
         );
         backend.updateMonsoonPacket(currentRoom.code, activeProgress.playerId, pkt).catch(() => {});
+        if (effectiveHostUidRef.current === activeProgress.playerId) {
+          eng.ghosts.forEach((g) => {
+            if (!g.isBotControlled) return;
+            const botPkt = eng.exportGhostPacket(g);
+            backend.updateMonsoonPacket(currentRoom.code, g.playerId, botPkt).catch(() => {});
+            if (botPkt.finished && !outcomeLockedRef.current && currentRoom.monsoonLaneMatch) {
+              backend
+                .updateRoom({
+                  ...currentRoom,
+                  status: 'finished',
+                  monsoonLaneMatch: {
+                    ...currentRoom.monsoonLaneMatch,
+                    status: 'finished',
+                    winnerId: g.playerId,
+                  },
+                  updatedAt: Date.now(),
+                })
+                .catch(() => {});
+            }
+          });
+        }
       }
 
       if (eng.ended && !outcomeLockedRef.current) {
@@ -748,6 +808,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
       className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] overflow-hidden bg-[#0E181E] select-none touch-none"
       style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      <BotTakeoverNoticePill message={botNotice} />
       {/* FULL-BLEED 60 FPS COURTYARD PLATFORMER CANVAS */}
       <canvas ref={canvasRef} className="w-full h-full block touch-none" />
       {controlMode === 'touch' && <FloatingTouchRing ring={ring} />}
@@ -868,6 +929,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                       colorHex: idMeta.colorHex,
                       isSelf: idMeta.isSelf,
                       isTeammate: idMeta.isTeammate,
+                      isBotControlled: idMeta.isBotControlled,
                       teamName: idMeta.teamName,
                       progressPct: 0,
                       kitesRescued: 0,
@@ -882,10 +944,15 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
                       : 'bg-slate-900/80 border-slate-700/80 text-slate-200'
                   }`}
                 >
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: runner.colorHex }}
-                  />
+                  {runner.isBotControlled ? (
+                    <BotAvatarIcon className="w-3.5 h-3.5 shrink-0" accentColor={runner.colorHex} />
+                  ) : (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: runner.colorHex }}
+                    />
+                  )}
+                  {runner.isBotControlled && <BotBadge />}
                   <span className="truncate max-w-[68px] uppercase tracking-wider">
                     {runner.name}
                   </span>
@@ -1078,6 +1145,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
           gameId="monsoonlane"
           level={level}
           progress={activeProgress}
+          room={isRoomMatch ? liveRoom : undefined}
           primaryActionLabel={
             trialContext
               ? trialContext.mode === 'gauntlet' && outcome.won && trialContext.stageIndex === 5
@@ -1111,6 +1179,9 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
               ? handleRetry
               : undefined
           }
+          onPlayVsBot={onPlayVsBot}
+          onCreateNewRoom={onCreateNewRoom}
+          onReturnToLobby={onReturnToLobby}
           onExitHome={onExit}
           exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
         />

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { createPortal } from 'react-dom';
-import { GameId, MainTabId, PlayerProgress } from '../types/game';
+import { ActiveMatchRecovery, GameId, MainTabId, PlayerProgress } from '../types/game';
+import { ActiveMatchRejoinBanner } from '../components/ActiveMatchRejoinBanner';
 import { AvatarSvg } from '../assets/svg/AnimalAvatars';
 import { HeroPedestalStage } from '../components/HeroPedestalStage';
 import { RollingCounter } from '../components/RollingCounter';
@@ -37,6 +38,10 @@ export type ShopModalTab = 'gems' | 'heroes' | 'pets' | 'boxes' | 'themes' | 'se
 export const HomeHub: React.FC<{
   progress: PlayerProgress;
   onlineCount: number;
+  recoverableMatch?: ActiveMatchRecovery | null;
+  rejoinBusy?: boolean;
+  onRejoinActiveMatch?: (rec: ActiveMatchRecovery) => void;
+  onLeaveActiveMatch?: (rec: ActiveMatchRecovery) => void;
   onNavigateTab: (tab: MainTabId) => void;
   onOpenOnline?: () => void;
   onOpenShop: (initialTab?: ShopModalTab) => void;
@@ -51,6 +56,10 @@ export const HomeHub: React.FC<{
 }> = ({
   progress,
   onlineCount,
+  recoverableMatch,
+  rejoinBusy,
+  onRejoinActiveMatch,
+  onLeaveActiveMatch,
   onNavigateTab,
   onOpenOnline,
   onOpenShop,
@@ -193,6 +202,16 @@ export const HomeHub: React.FC<{
             </button>
           </div>
         </div>
+
+        {/* ACTIVE MATCH REJOIN BANNER */}
+        {recoverableMatch && onRejoinActiveMatch && onLeaveActiveMatch && (
+          <ActiveMatchRejoinBanner
+            recovery={recoverableMatch}
+            busy={rejoinBusy}
+            onRejoin={onRejoinActiveMatch}
+            onLeave={onLeaveActiveMatch}
+          />
+        )}
 
         {/* MIDDLE STAGE: CLEAN DECLUTTERED RAILS + 360° HERO & LIFELIKE PET PEDESTAL */}
         <div className="relative z-10 flex-1 min-h-0 flex items-center justify-between my-0.5">

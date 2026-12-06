@@ -25,7 +25,9 @@ import { BackRoundButton, PauseHudButton, SoundHudButton } from '../../component
 import { useGameContext } from '../../context/GameContext';
 import { backend } from '../../services/backend';
 import { asArray, asRecord, normalizeBingoMatchState } from '../../utils/rtdbSafe';
-import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../../utils/playerIdentity';
+import { getPlayerIdentity } from '../../utils/playerIdentity';
+import { BotAvatarIcon, BotBadge, BotTakeoverNoticePill } from '../../components/BotAvatarIcon';
+import { useRoomMatchLifecycle } from '../../hooks/useRoomMatchLifecycle';
 import { useParticleBurst } from '../../components/ParticleBurst';
 import { MatchResultOverlay } from '../../components/MatchResultOverlay';
 import { HelpGuideButton, HowToPlayModal } from '../../components/HowToPlayModal';
@@ -100,6 +102,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   rivalMode,
   onExit,
   onSwitchRival,
+  onPlayVsBot,
+  onCreateNewRoom,
+  onReturnToLobby,
   onWinLevel,
   onTrialComplete,
   onProgressTick,
@@ -190,10 +195,16 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
   const lastPointerTileRef = useRef<{ num: number; at: number } | null>(null);
   const lastPointerCallAtRef = useRef<number>(0);
 
-  const sortedRoomPlayers = useMemo(() => {
-    if (!isMultiplayer) return [];
-    return sortRoomPlayersDeterministically(asArray((liveRoom ?? room)?.players));
-  }, [isMultiplayer, liveRoom, room]);
+  const { sortedRoomPlayers, effectiveHostUid, botNotice } = useRoomMatchLifecycle(
+    isMultiplayer ? liveRoom ?? room ?? null : null,
+    activeProgress.playerId
+  );
+  const effectiveHostUidRef = useRef<string>(effectiveHostUid);
+  effectiveHostUidRef.current = effectiveHostUid;
+  const botControlledUidsRef = useRef<Set<string>>(new Set());
+  botControlledUidsRef.current = new Set(
+    sortedRoomPlayers.filter((p) => p.isBotControlled).map((p) => p.id)
+  );
 
   const safeParticipants = useMemo(() => {
     const raw = asArray<BingoParticipantState>(match.participants);
@@ -373,6 +384,16 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       const prev = matchRef.current;
       const prevCalled = asArray<number>(prev.calledNumbers);
       const nextCalled = asArray<number>(nextMatch.calledNumbers);
+      const isFreshRematch =
+        prev.matchId !== nextMatch.matchId && updated.status === 'playing';
+      if (isFreshRematch) {
+        resultDispatchedRef.current = false;
+        setSelectedNumber(null);
+        setBonusGemsCollected(0);
+        setJustCalledTile(null);
+        setBonusPopTile(null);
+        setTickerText('Rematch started • Tap any number');
+      }
       const changed =
         prev.matchId !== nextMatch.matchId ||
         nextCalled.length !== prevCalled.length ||
@@ -755,15 +776,34 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
           }
         } else if (curPhase === 'BOT_TURN') {
           if (isMultiplayerRef.current) {
-            // Live room: wait for real friend's turn & update passive countdown cleanly (zero bots)
             if (active?.id === progress.playerId) {
               enterNextTurnPhase(curMatch, curTurnMs);
             } else {
+              const isRemoteBotControlled = Boolean(
+                active && botControlledUidsRef.current.has(active.id)
+              );
+              const isHostDriver = effectiveHostUidRef.current === progress.playerId;
+
               turnRemainingMsRef.current = Math.max(0, turnRemainingMsRef.current - dtMs);
               const wholeSec = Math.max(0, Math.ceil(turnRemainingMsRef.current / 1000));
               if (wholeSec !== urgentTickSecondRef.current) {
                 urgentTickSecondRef.current = wholeSec;
                 setSecondsLeft(wholeSec);
+              }
+
+              if (isRemoteBotControlled && isHostDriver && active) {
+                botElapsedMsRef.current += dtMs;
+                if (botElapsedMsRef.current >= 1200) {
+                  const curSet = new Set(curCalled);
+                  const pick = chooseBotCallNumber(
+                    asArray<number>(active.board),
+                    curSet,
+                    0.72,
+                    curLocked
+                  );
+                  sfx.softTap();
+                  commitCallNumber(pick, active);
+                }
               }
             }
           } else {
@@ -946,6 +986,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       className="fixed inset-0 z-[40] max-w-[430px] mx-auto w-full h-[100dvh] flex flex-col justify-between overflow-hidden pt-[max(10px,env(safe-area-inset-top))] pb-[max(16px,env(safe-area-inset-bottom))] select-none touch-none"
       style={{ touchAction: 'none', WebkitUserSelect: 'none', userSelect: 'none' }}
     >
+      <BotTakeoverNoticePill message={botNotice} />
       {/* Softly Blurred Sunlit Temple Courtyard Backdrop + Warm Obsidian Vignette */}
       <img
         src="/art/courtyard-bg.jpg"
@@ -1101,7 +1142,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                     }}
                   >
                     <div className="w-full h-full rounded-full overflow-hidden bg-slate-900 border border-slate-950 flex items-center justify-center">
-                      {!p.isHuman && p.portraitSrc ? (
+                      {idMeta?.isBotControlled ? (
+                        <BotAvatarIcon className="w-7 h-7" accentColor={playerColorHex} />
+                      ) : !p.isHuman && p.portraitSrc ? (
                         <img
                           src={p.portraitSrc}
                           alt={p.name}
@@ -1128,7 +1171,8 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 </div>
 
                 <div className="mt-1 flex items-center justify-center gap-1 max-w-full">
-                  <span className="font-sans font-bold text-[10.5px] text-slate-100 truncate max-w-[60px] leading-tight">
+                  {idMeta?.isBotControlled && <BotBadge />}
+                  <span className="font-sans font-bold text-[10.5px] text-slate-100 truncate max-w-[54px] leading-tight">
                     {p.name}
                   </span>
                   {isMultiplayer && isSelf && (
@@ -1175,18 +1219,27 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
       <div className="relative z-20 shrink-0 -mb-2.5 mt-1 flex items-center justify-center gap-1.5 px-3 max-w-full">
         {!safeWinnerId && activeParticipant && (
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#121927]/95 border border-[#C6933E]/75 shadow shrink-0">
-            <span
-              className="w-2 h-2 rounded-full shrink-0"
-              style={{
-                backgroundColor:
-                  playerIdentityMap.get(activeParticipant.id)?.colorHex ??
-                  (isPlayerTurnActive ? '#F6D365' : '#34D399'),
-              }}
-            />
+            {playerIdentityMap.get(activeParticipant.id)?.isBotControlled ? (
+              <BotAvatarIcon
+                className="w-3.5 h-3.5 shrink-0"
+                accentColor={playerIdentityMap.get(activeParticipant.id)?.colorHex}
+              />
+            ) : (
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor:
+                    playerIdentityMap.get(activeParticipant.id)?.colorHex ??
+                    (isPlayerTurnActive ? '#F6D365' : '#34D399'),
+                }}
+              />
+            )}
             <span className="font-display font-black text-[10.5px] tracking-wider uppercase text-amber-100 tabular-nums whitespace-nowrap">
               {isPlayerTurnActive
                 ? `YOUR TURN • ${String(secondsLeft).padStart(2, '0')}s`
-                : `${activeParticipant.name.toUpperCase()}'S TURN • ${String(secondsLeft).padStart(2, '0')}s`}
+                : `${
+                    playerIdentityMap.get(activeParticipant.id)?.isBotControlled ? 'BOT • ' : ''
+                  }${activeParticipant.name.toUpperCase()}'S TURN • ${String(secondsLeft).padStart(2, '0')}s`}
             </span>
           </div>
         )}
@@ -1476,6 +1529,7 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
             gameId="bingo25"
             level={match.level}
             progress={progress}
+            room={isMultiplayer ? liveRoom ?? room : undefined}
             primaryActionLabel={
               trialContext
                 ? trialContext.mode === 'gauntlet' && resultMeta.won && trialContext.stageIndex === 5
@@ -1512,6 +1566,9 @@ export const Bingo25Game: React.FC<GameComponentProps> = ({
                 ? () => restartSoloMatch(match.level)
                 : undefined
             }
+            onPlayVsBot={onPlayVsBot}
+            onCreateNewRoom={onCreateNewRoom}
+            onReturnToLobby={onReturnToLobby}
             onExitHome={onExit}
             exitHomeLabel={trialContext ? 'BACK TO TRIALS' : effectiveRivalMode ? 'BACK TO GAMES' : 'WORLD MAP'}
           />

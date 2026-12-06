@@ -38,6 +38,7 @@ export interface MarbleEntity {
   teamName?: 'GOLD' | 'EMERALD' | null;
   isHuman: boolean;
   isBot: boolean;
+  isBotControlled?: boolean;
   totalS: number;
   s: number;
   d: number;
@@ -162,6 +163,7 @@ export class MarbleRushPhysics {
   private accumulator = 0;
   private lastCountdownShown = 4;
   private finishedOrderCount = 0;
+  public canSimulateBotTakeover = false;
 
   constructor(
     level: MarbleRushLevel,
@@ -307,11 +309,28 @@ export class MarbleRushPhysics {
     return idx >= 0 ? idx + 1 : 1;
   }
 
+  public setRoomBotTakeoverState(
+    botControlledIds: Set<string>,
+    isEffectiveHost: boolean
+  ): void {
+    this.canSimulateBotTakeover = isEffectiveHost;
+    for (const m of this.marbles) {
+      if (m.isHuman || m.isBot) continue;
+      const isTakeover = botControlledIds.has(m.id);
+      m.isBotControlled = isTakeover;
+      m.isRemoteGhost = !(isTakeover && isEffectiveHost);
+      if (isTakeover) {
+        m.aiSkill = 0.68;
+      }
+    }
+  }
+
   public applyRemotePackets(packets: Record<string, MarblePlayerPacket>, selfId: string): void {
     for (const pkt of Object.values(packets)) {
       if (pkt.playerId === selfId) continue;
       const m = this.marbles.find((x) => x.id === pkt.playerId);
       if (!m) continue;
+      if (m.isBotControlled && this.canSimulateBotTakeover) continue;
       m.isRemoteGhost = true;
       m.totalS = pkt.lap * this.sampler.totalLength + pkt.s - this.sampler.totalLength;
       m.s = pkt.s;
@@ -327,23 +346,26 @@ export class MarbleRushPhysics {
     }
   }
 
-  public exportHumanPacket(): MarblePlayerPacket {
-    const h = this.getHumanMarble();
+  public exportMarblePacket(m: MarbleEntity): MarblePlayerPacket {
     return {
-      playerId: h.id,
-      name: h.name,
-      avatarId: h.avatarId,
-      colorIdx: h.colorIdx,
-      s: h.s,
-      d: h.d,
-      y: h.yOffset,
-      speed: h.speed,
-      boosting: h.boostActiveTimer > 0,
-      lap: h.lap,
-      finished: h.finished,
-      finishTimeSec: h.finishTimeSec ?? undefined,
+      playerId: m.id,
+      name: m.name,
+      avatarId: m.avatarId,
+      colorIdx: m.colorIdx,
+      s: m.s,
+      d: m.d,
+      y: m.yOffset,
+      speed: m.speed,
+      boosting: m.boostActiveTimer > 0,
+      lap: m.lap,
+      finished: m.finished,
+      finishTimeSec: m.finishTimeSec ?? undefined,
       updatedAt: Date.now(),
     };
+  }
+
+  public exportHumanPacket(): MarblePlayerPacket {
+    return this.exportMarblePacket(this.getHumanMarble());
   }
 
   public step(rawDtSec: number): void {
@@ -465,7 +487,7 @@ export class MarbleRushPhysics {
 
       // Compute target cruise speed with downhill gravity & balanced rubber-banding
       let targetSpeed = BASE_TARGET_SPEED + Math.min(5, this.level.level * 0.045);
-      if (m.isBot) {
+      if (m.isBot || m.isBotControlled) {
         const gapToHuman = human.totalS - m.totalS;
         const rubberBand = clamp(gapToHuman * 0.09, -2.8, 3.2);
         targetSpeed = targetSpeed * (0.85 + (m.aiSkill - 0.5) * 0.28) + rubberBand;

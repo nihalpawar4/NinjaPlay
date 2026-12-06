@@ -105,6 +105,8 @@ export interface MonsoonGhostRival {
   accentHex?: string;
   isTeammate?: boolean;
   teamName?: 'GOLD' | 'EMERALD' | null;
+  isBotControlled?: boolean;
+  botClimbProgress?: number;
   x: number;
   y: number;
   targetX: number;
@@ -224,6 +226,8 @@ export class MonsoonLaneEngine {
   private rivalConfig: RivalModeConfig | null = null;
   private rivalProgress = 0;
   private rivalPath: Array<{ x: number; y: number }> = [];
+  private climbPath: Array<{ x: number; y: number }> = [];
+  public canSimulateBotTakeover = false;
   private allowedRoomPlayerIds: Set<string> | null = null;
 
   constructor(
@@ -325,19 +329,21 @@ export class MonsoonLaneEngine {
         ? Math.min(...this.kites.map((k) => k.y))
         : level.courseTopY + 180;
 
+    const sortedSteps = [...level.platforms]
+      .sort((a, b) => b.y - a.y)
+      .filter((p) => p.y < level.groundY - 12);
+    const topKite =
+      level.kites.length > 0
+        ? [...level.kites].sort((a, b) => a.y - b.y)[0]
+        : { x: level.spawnX, y: this.summitY };
+    this.climbPath = [
+      { x: level.spawnX + 18, y: level.spawnY },
+      ...sortedSteps.map((p) => ({ x: p.x + p.w * 0.5, y: p.y })),
+      { x: topKite.x, y: topKite.y + 18 },
+    ];
+
     if (this.rivalConfig) {
-      const sortedSteps = [...level.platforms]
-        .sort((a, b) => b.y - a.y)
-        .filter((p) => p.y < level.groundY - 12);
-      const topKite =
-        level.kites.length > 0
-          ? [...level.kites].sort((a, b) => a.y - b.y)[0]
-          : { x: level.spawnX, y: this.summitY };
-      this.rivalPath = [
-        { x: level.spawnX + 18, y: level.spawnY },
-        ...sortedSteps.map((p) => ({ x: p.x + p.w * 0.5, y: p.y })),
-        { x: topKite.x, y: topKite.y + 18 },
-      ];
+      this.rivalPath = this.climbPath;
       const meta = getRivalMeta(this.rivalConfig.rivalId);
       this.ghosts.set(`rival_${this.rivalConfig.rivalId}`, {
         playerId: `rival_${this.rivalConfig.rivalId}`,
@@ -420,6 +426,25 @@ export class MonsoonLaneEngine {
     return Math.round(clamp(this.rivalProgress * 100, 0, 100));
   }
 
+  private samplePathPosition(
+    path: Array<{ x: number; y: number }>,
+    progress01: number
+  ): { x: number; y: number; facing: 1 | -1 } | null {
+    if (path.length < 2) return null;
+    const segCount = path.length - 1;
+    const scaled = clamp(progress01, 0, 1) * segCount;
+    const idx = Math.min(segCount - 1, Math.floor(scaled));
+    const localT = scaled - idx;
+    const pA = path[idx];
+    const pB = path[idx + 1];
+    const hopArc = Math.sin(localT * Math.PI) * 28;
+    return {
+      x: pA.x + (pB.x - pA.x) * localT,
+      y: pA.y + (pB.y - pA.y) * localT - hopArc,
+      facing: pB.x >= pA.x ? 1 : -1,
+    };
+  }
+
   private stepRivalGhost(dt: number): void {
     if (!this.rivalConfig || this.rivalPath.length < 2) return;
     const courseSec = Math.max(
@@ -427,29 +452,66 @@ export class MonsoonLaneEngine {
       this.level.timeLimitSec * (1.22 - this.rivalConfig.skillFactor * 0.58)
     );
     this.rivalProgress = Math.min(1, this.rivalProgress + dt / courseSec);
-    const segCount = this.rivalPath.length - 1;
-    const scaled = this.rivalProgress * segCount;
-    const idx = Math.min(segCount - 1, Math.floor(scaled));
-    const localT = scaled - idx;
-    const pA = this.rivalPath[idx];
-    const pB = this.rivalPath[idx + 1];
-    const hopArc = Math.sin(localT * Math.PI) * 28;
-    const nx = pA.x + (pB.x - pA.x) * localT;
-    const ny = pA.y + (pB.y - pA.y) * localT - hopArc;
+    const pos = this.samplePathPosition(this.rivalPath, this.rivalProgress);
     const gid = `rival_${this.rivalConfig.rivalId}`;
     const ghost = this.ghosts.get(gid);
-    if (ghost) {
-      ghost.facing = pB.x >= pA.x ? 1 : -1;
-      ghost.targetX = nx;
-      ghost.targetY = ny;
-      ghost.x = nx;
-      ghost.y = ny;
+    if (ghost && pos) {
+      ghost.facing = pos.facing;
+      ghost.targetX = pos.x;
+      ghost.targetY = pos.y;
+      ghost.x = pos.x;
+      ghost.y = pos.y;
       ghost.progressPct = Math.round(this.rivalProgress * 100);
       ghost.finished = this.rivalProgress >= 1;
     }
     if (this.rivalProgress >= 1 && !this.ended && this.winCinematicTimer < 0) {
       this.forceExternalFinish(false);
     }
+  }
+
+  private stepRoomBotTakeovers(dt: number): void {
+    if (!this.isRoomMode || !this.canSimulateBotTakeover || this.climbPath.length < 2) return;
+    const courseSec = Math.max(16, this.level.timeLimitSec * 0.85);
+    this.ghosts.forEach((g) => {
+      if (!g.isBotControlled || g.finished) return;
+      const curProg = g.botClimbProgress ?? clamp(g.progressPct / 100, 0, 1);
+      const nextProg = Math.min(1, curProg + dt / courseSec);
+      g.botClimbProgress = nextProg;
+      const pos = this.samplePathPosition(this.climbPath, nextProg);
+      if (pos) {
+        g.facing = pos.facing;
+        g.targetX = pos.x;
+        g.targetY = pos.y;
+        g.x = pos.x;
+        g.y = pos.y;
+      }
+      g.progressPct = Math.round(nextProg * 100);
+      g.kitesRescued =
+        nextProg >= 1
+          ? this.kites.length
+          : Math.min(this.kites.length, Math.floor(nextProg * this.kites.length));
+      g.finished = nextProg >= 1;
+    });
+  }
+
+  public exportGhostPacket(g: MonsoonGhostRival): MonsoonPlayerPacket {
+    return {
+      playerId: g.playerId,
+      name: g.name,
+      heroId: g.heroId,
+      avatarId: g.avatarId,
+      x: Math.round(g.x),
+      y: Math.round(g.y),
+      vx: 0,
+      vy: 0,
+      facing: g.facing,
+      kitesRescued: g.kitesRescued,
+      totalKites: this.kites.length,
+      coinsCollected: 0,
+      progressPct: g.progressPct,
+      finished: g.finished,
+      updatedAt: Date.now(),
+    };
   }
 
   public exportPacket(playerId: string, name: string, heroId: HeroId, avatarId: AvatarId): MonsoonPlayerPacket {
@@ -486,6 +548,7 @@ export class MonsoonLaneEngine {
       accentHex: string;
       isTeammate?: boolean;
       teamName?: 'GOLD' | 'EMERALD' | null;
+      isBotControlled?: boolean;
     }>,
     selfId: string,
     selfMeta?: {
@@ -493,12 +556,14 @@ export class MonsoonLaneEngine {
       accentHex: string;
       label: string;
       teamName?: 'GOLD' | 'EMERALD' | null;
-    } | null
+    } | null,
+    isEffectiveHost = false
   ): void {
     this.isRoomMode = true;
     this.rivalConfig = null;
     this.rivalPath = [];
     this.selfIdentity = selfMeta ?? null;
+    this.canSimulateBotTakeover = isEffectiveHost;
     this.allowedRoomPlayerIds = new Set(participants.map((p) => p.playerId));
 
     for (const existingId of Array.from(this.ghosts.keys())) {
@@ -516,6 +581,7 @@ export class MonsoonLaneEngine {
       const spawnX = clamp(this.level.spawnX + laneOffset, 28, this.level.courseWidth - 28);
       const existing = this.ghosts.get(p.playerId);
       if (existing) {
+        const flippedToBot = !existing.isBotControlled && Boolean(p.isBotControlled);
         existing.name = p.name;
         existing.heroId = p.heroId;
         existing.avatarId = p.avatarId;
@@ -523,6 +589,12 @@ export class MonsoonLaneEngine {
         existing.accentHex = p.accentHex;
         existing.isTeammate = p.isTeammate;
         existing.teamName = p.teamName ?? null;
+        existing.isBotControlled = Boolean(p.isBotControlled);
+        if (flippedToBot) {
+          existing.botClimbProgress = clamp(existing.progressPct / 100, 0, 0.99);
+        } else if (!p.isBotControlled) {
+          existing.botClimbProgress = undefined;
+        }
       } else {
         this.ghosts.set(p.playerId, {
           playerId: p.playerId,
@@ -533,6 +605,7 @@ export class MonsoonLaneEngine {
           accentHex: p.accentHex,
           isTeammate: p.isTeammate,
           teamName: p.teamName ?? null,
+          isBotControlled: Boolean(p.isBotControlled),
           x: spawnX,
           y: this.level.spawnY,
           targetX: spawnX,
@@ -552,6 +625,7 @@ export class MonsoonLaneEngine {
       if (this.allowedRoomPlayerIds && !this.allowedRoomPlayerIds.has(pid)) continue;
       const existing = this.ghosts.get(pid);
       if (existing) {
+        if (existing.isBotControlled && this.canSimulateBotTakeover) continue;
         existing.targetX = pkt.x;
         existing.targetY = pkt.y;
         existing.facing = pkt.facing;
@@ -647,6 +721,8 @@ export class MonsoonLaneEngine {
       if (this.rivalConfig) {
         this.stepRivalGhost(dt);
         if (this.ended) return;
+      } else if (this.isRoomMode) {
+        this.stepRoomBotTakeovers(dt);
       }
     }
 

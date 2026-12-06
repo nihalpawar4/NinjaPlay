@@ -862,11 +862,16 @@ export class GlowTrailsRenderer {
       ctx.fillStyle = '#1B1103';
       ctx.fillText('YOU', cx, cy);
     } else {
-      const label = spirit.teamName ? `${spirit.name} • ${spirit.teamName[0]}` : spirit.name;
+      const botPrefix = spirit.isBotControlled ? 'BOT • ' : '';
+      const label = spirit.teamName
+        ? `${botPrefix}${spirit.name} • ${spirit.teamName[0]}`
+        : `${botPrefix}${spirit.name}`;
       const textW = ctx.measureText(label).width;
       const w = Math.max(44, textW + 18);
-      ctx.fillStyle = 'rgba(10, 15, 25, 0.88)';
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+      ctx.fillStyle = spirit.isBotControlled ? 'rgba(28, 22, 12, 0.92)' : 'rgba(10, 15, 25, 0.88)';
+      ctx.strokeStyle = spirit.isBotControlled
+        ? 'rgba(218, 179, 108, 0.72)'
+        : 'rgba(255, 255, 255, 0.22)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.roundRect(cx - w * 0.5, cy - 8, w, 15, 7.5);
@@ -878,7 +883,7 @@ export class GlowTrailsRenderer {
       ctx.arc(cx - w * 0.5 + 7, cy - 0.5, 3, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.fillStyle = '#F8FAFC';
+      ctx.fillStyle = spirit.isBotControlled ? '#FDE68A' : '#F8FAFC';
       ctx.textAlign = 'left';
       ctx.fillText(label, cx - w * 0.5 + 13, cy);
     }
