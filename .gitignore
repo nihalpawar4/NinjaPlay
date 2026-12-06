@@ -1,0 +1,28 @@
+# Dependencies & build output
+node_modules/
+dist/
+dist-ssr/
+*.local
+*.tsbuildinfo
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+*serviceAccount*.json
+
+# OS, editor & stray compiled scratch artifacts
+.DS_Store
+.vercel/
+/main
+*.log
+*.swp
+*.swo
+*~
+android/app/build/
+android/.gradle/
+android/local.properties

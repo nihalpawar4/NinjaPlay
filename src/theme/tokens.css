@@ -1,0 +1,685 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-display: 'Barlow Condensed', sans-serif;
+  --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --hud-bg: rgba(14, 19, 30, 0.92);
+  --hud-bg-deep: rgba(10, 14, 22, 0.96);
+  --hud-border: rgba(218, 179, 108, 0.24);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  height: auto;
+  width: 100%;
+  font-family: var(--font-sans);
+  background-color: #060a10;
+  overflow-x: hidden;
+  overflow-y: auto;
+  user-select: none;
+}
+
+.ninjaplay-app-shell {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.ninja-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.ninja-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ninja-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 201, 51, 0.32);
+  border-radius: 9999px;
+}
+
+@keyframes ctaShimmer {
+  0% {
+    transform: translateX(-160%) skewX(-22deg);
+  }
+  42%,
+  100% {
+    transform: translateX(260%) skewX(-22deg);
+  }
+}
+
+@keyframes ctaAuraPulse {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scaleX(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scaleX(1.03);
+  }
+}
+
+/* Primary Golden Beveled CTA */
+.btn-gold-glow {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-family: var(--font-display);
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #ffffff;
+  text-shadow:
+    0 2px 0 #7c3500,
+    -1px -1px 0 rgba(92, 40, 0, 0.85),
+    1px -1px 0 rgba(92, 40, 0, 0.85),
+    -1px 1px 0 rgba(92, 40, 0, 0.85),
+    1px 1px 0 rgba(92, 40, 0, 0.85),
+    0 4px 8px rgba(0, 0, 0, 0.48);
+  background: linear-gradient(180deg, #fde68a 0%, #f5b82e 46%, #d97706 86%, #b45309 100%);
+  border: 1.5px solid #fde68a;
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.78),
+    inset 0 -3px 2px rgba(124, 53, 0, 0.5),
+    0 4px 0 #7c3500,
+    0 10px 22px rgba(0, 0, 0, 0.5);
+  transition:
+    transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 180ms ease,
+    filter 180ms ease;
+  cursor: pointer;
+}
+
+.btn-gold-glow::before {
+  content: '';
+  position: absolute;
+  inset: 2px 6px auto 6px;
+  height: 40%;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0.04) 100%);
+  pointer-events: none;
+}
+
+.btn-gold-glow::after {
+  content: '';
+  position: absolute;
+  top: -25%;
+  left: 0;
+  width: 36%;
+  height: 150%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.36), transparent);
+  animation: ctaShimmer 4s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.btn-gold-glow:hover:not(:disabled),
+.btn-gold-glow:focus-visible:not(:disabled) {
+  filter: brightness(1.05);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.85),
+    inset 0 -3px 2px rgba(124, 53, 0, 0.5),
+    0 4px 0 #7c3500,
+    0 12px 26px rgba(0, 0, 0, 0.58);
+  outline: none;
+}
+
+.btn-gold-glow:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.6),
+    0 1px 0 #7c3500,
+    0 4px 10px rgba(0, 0, 0, 0.48);
+}
+
+.btn-gold-glow:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+  filter: saturate(0.75);
+}
+
+.cta-aura-wrap {
+  position: relative;
+}
+
+/* Secondary Emerald/Jade Beveled CTA */
+.btn-emerald-glow {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  font-family: var(--font-display);
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #ffffff;
+  text-shadow:
+    0 2px 0 #022c22,
+    0 3px 8px rgba(0, 0, 0, 0.55);
+  background: linear-gradient(180deg, #10b981 0%, #0b6e5c 48%, #063d34 100%);
+  border: 1.5px solid rgba(110, 231, 183, 0.48);
+  box-shadow:
+    inset 0 1.5px 0 rgba(209, 250, 229, 0.38),
+    inset 0 -3px 2px rgba(2, 44, 34, 0.72),
+    0 4px 0 #022c22,
+    0 8px 18px rgba(0, 0, 0, 0.48);
+  transition:
+    transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 180ms ease,
+    border-color 180ms ease;
+  cursor: pointer;
+}
+
+.btn-emerald-glow::before {
+  content: '';
+  position: absolute;
+  inset: 2px 6px auto 6px;
+  height: 36%;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0) 100%);
+  pointer-events: none;
+}
+
+.btn-emerald-glow:hover:not(:disabled),
+.btn-emerald-glow:focus-visible:not(:disabled) {
+  border-color: rgba(167, 243, 208, 0.72);
+  filter: brightness(1.04);
+  box-shadow:
+    inset 0 1.5px 0 rgba(209, 250, 229, 0.45),
+    0 4px 0 #022c22,
+    0 10px 22px rgba(0, 0, 0, 0.55);
+  outline: none;
+}
+
+.btn-emerald-glow:active:not(:disabled) {
+  transform: translateY(3px) scale(0.985);
+  box-shadow:
+    inset 0 1px 0 rgba(167, 243, 208, 0.3),
+    0 1px 0 #022c22,
+    0 3px 8px rgba(0, 0, 0, 0.45);
+}
+
+/* Matte Obsidian Beveled HUD Panel */
+.hud-panel {
+  background: var(--hud-bg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid var(--hud-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 10px 26px rgba(0, 0, 0, 0.48);
+}
+
+.hud-icon-btn {
+  position: relative;
+  background: linear-gradient(180deg, #1b2436 0%, #0e131e 100%);
+  border: 1px solid rgba(218, 179, 108, 0.3);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 4px 0 #05080f,
+    0 8px 18px rgba(0, 0, 0, 0.48);
+  transition:
+    transform 150ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    border-color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.hud-icon-btn:hover {
+  transform: scale(1.04);
+  border-color: rgba(218, 179, 108, 0.62);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 4px 0 #05080f,
+    0 10px 20px rgba(0, 0, 0, 0.56);
+}
+
+.hud-icon-btn:active {
+  transform: translateY(2px) scale(0.95);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 1px 0 rgba(6, 10, 18, 0.95);
+}
+
+/* 2026 Modern Glassmorphic Bottom Nav Shell */
+.nav-dock-2026 {
+  background: linear-gradient(180deg, rgba(16, 24, 40, 0.88) 0%, rgba(8, 13, 24, 0.96) 100%);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-top: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 -12px 32px rgba(0, 0, 0, 0.65);
+}
+
+/* Embossed Golden Display Typography */
+.text-embossed-gold {
+  background: linear-gradient(180deg, #fff8c9 0%, #ffd23f 48%, #f59e0b 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 0 #662800) drop-shadow(0 4px 10px rgba(0, 0, 0, 0.65));
+}
+
+.text-embossed-white {
+  text-shadow: 0 2px 0 rgba(7, 11, 20, 0.95), 0 3px 10px rgba(0, 0, 0, 0.68);
+}
+
+/* 3D Carved Bingo Tactile Tiles */
+.bingo-tile-cream {
+  background: linear-gradient(180deg, #fffaf0 0%, #f4e1bc 58%, #d4af74 100%);
+  border: 1.5px solid #fffdf7;
+  box-shadow:
+    inset 0 2px 1px rgba(255, 255, 255, 0.96),
+    inset 0 -2px 2px rgba(154, 107, 50, 0.35),
+    0 4px 0 #8d6432,
+    0 6px 12px rgba(0, 0, 0, 0.42);
+  color: #46230a;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.bingo-tile-coral {
+  background: linear-gradient(180deg, #ff8774 0%, #ef4444 48%, #b91c1c 100%);
+  border: 1.5px solid #fecaca;
+  box-shadow:
+    inset 0 2px 1px rgba(255, 255, 255, 0.6),
+    inset 0 -2px 2px rgba(127, 29, 29, 0.55),
+    0 4px 0 #7f1d1d,
+    0 0 16px rgba(239, 68, 68, 0.65);
+  color: #fffbeb;
+  text-shadow: 0 1.5px 0 rgba(127, 29, 29, 0.9);
+}
+
+.bingo-tile-emerald {
+  background: linear-gradient(180deg, #6ee7b7 0%, #16a34a 50%, #14532d 100%);
+  border: 1.5px solid #bbf7d0;
+  box-shadow:
+    inset 0 2px 1px rgba(255, 255, 255, 0.6),
+    inset 0 -2px 2px rgba(20, 83, 45, 0.55),
+    0 4px 0 #052e16,
+    0 0 16px rgba(34, 197, 94, 0.65);
+  color: #fef9c3;
+  text-shadow: 0 1.5px 0 rgba(5, 46, 22, 0.9);
+}
+
+/* =====================================================
+   NATURAL 3D HERO BREATHING, PET VERTICAL JUMP & BOX 3D
+   (Strictly NO flat 2D card-flip animations on Hero/Pet)
+   ===================================================== */
+
+@keyframes heroIdleBreath {
+  0%,
+  100% {
+    transform: translateY(0px) scaleY(1) scaleX(1);
+  }
+  50% {
+    transform: translateY(-2.5px) scaleY(1.015) scaleX(0.992);
+  }
+}
+
+@keyframes petNaturalIdle {
+  0%,
+  100% {
+    transform: translateY(0px) scaleY(1) scaleX(1);
+  }
+  50% {
+    transform: translateY(-1.5px) scaleY(1.028) scaleX(0.985);
+  }
+}
+
+/* Physically weighted joyful vertical hop/jump (NO FLIP!) */
+@keyframes petNaturalJump {
+  0% {
+    transform: translateY(0px) scaleX(1) scaleY(1);
+  }
+  15% {
+    transform: translateY(4px) scaleX(1.11) scaleY(0.84);
+  }
+  42% {
+    transform: translateY(-56px) scaleX(0.94) scaleY(1.08);
+  }
+  56% {
+    transform: translateY(-60px) scaleX(0.98) scaleY(1.03);
+  }
+  82% {
+    transform: translateY(4px) scaleX(1.1) scaleY(0.87);
+  }
+  92% {
+    transform: translateY(-3px) scaleX(0.98) scaleY(1.02);
+  }
+  100% {
+    transform: translateY(0px) scaleX(1) scaleY(1);
+  }
+}
+
+@keyframes dustShockwave {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+/* 4-Stage Spatial Propelling Unboxing & Frameless Victory Perspectives */
+@keyframes boxLevitateCharge {
+  0% {
+    transform: translateY(38px) scale(0.76);
+    opacity: 0;
+  }
+  100% {
+    transform: translateY(0px) scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes boxEnergyCompress {
+  0% {
+    transform: translateY(0px) scaleX(1) scaleY(1);
+  }
+  58% {
+    transform: translateY(5px) scaleX(1.06) scaleY(0.91);
+  }
+  100% {
+    transform: translateY(-4px) scaleX(0.97) scaleY(1.04);
+  }
+}
+
+@keyframes itemPropelArc {
+  0% {
+    opacity: 0;
+    transform: translateY(90px) scale(0.35);
+  }
+  65% {
+    opacity: 1;
+    transform: translateY(-22px) scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0px) scale(1);
+  }
+}
+
+@keyframes starPropelArc {
+  0% {
+    opacity: 0;
+    transform: translateY(28px) scale(0.3);
+  }
+  66% {
+    opacity: 1;
+    transform: translateY(-8px) scale(1.08);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0px) scale(1);
+  }
+}
+
+@keyframes spatialTitleGlide {
+  0% {
+    opacity: 0;
+    transform: translateY(-24px) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0px) scale(1);
+  }
+}
+
+@keyframes chestHoverFloat {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes boxImpactBurst {
+  0% {
+    transform: scale(0.85);
+    opacity: 1;
+  }
+  60% {
+    transform: scale(1.45);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+@keyframes volumetricRaySpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes springRevealIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.55) translateY(28px);
+  }
+  68% {
+    opacity: 1;
+    transform: scale(1.05) translateY(-4px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.anim-ninja-idle {
+  animation: heroIdleBreath 3s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.anim-pet-natural-idle {
+  animation: petNaturalIdle 2.5s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.anim-pet-natural-jump {
+  animation: petNaturalJump 0.78s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  transform-origin: center bottom;
+}
+
+.anim-shockwave {
+  animation: dustShockwave 0.6s ease-out forwards;
+}
+
+.anim-box-levitate {
+  animation: boxLevitateCharge 0.4s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.anim-box-compress {
+  animation: boxEnergyCompress 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  transform-origin: center bottom;
+}
+
+.anim-item-propel {
+  animation: itemPropelArc 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.anim-star-propel {
+  animation: starPropelArc 0.48s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-spatial-title {
+  animation: spatialTitleGlide 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-chest-float {
+  animation: chestHoverFloat 3.4s ease-in-out infinite;
+}
+
+.anim-box-burst {
+  animation: boxImpactBurst 0.32s ease-out forwards;
+}
+
+.anim-rays-spin {
+  animation: volumetricRaySpin 14s linear infinite;
+}
+
+.anim-spring-reveal {
+  animation: springRevealIn 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Obsidian Sanctum Theme crisp warm metallic rim */
+[data-theme='obsidian-stealth'] .hud-icon-btn:hover,
+[data-theme='obsidian-stealth'] .stealth-hover:hover {
+  border-color: #e5b84b;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 4px 0 #05070b,
+    0 10px 22px rgba(0, 0, 0, 0.56);
+}
+
+@keyframes fireflyFloat {
+  0%,
+  100% {
+    transform: translate(0, 0) scale(0.9);
+    opacity: 0.35;
+  }
+  50% {
+    transform: translate(12px, -18px) scale(1.25);
+    opacity: 0.95;
+  }
+}
+
+.firefly-particle {
+  animation: fireflyFloat 4.8s ease-in-out infinite;
+}
+
+/* Splash Courtyard Squad Idle, Gentle Pet Hop & Drifting Dust Motes */
+@keyframes splashRabbitHop {
+  0%,
+  70%,
+  100% {
+    transform: translateY(0px) scaleY(1) scaleX(1);
+  }
+  75% {
+    transform: translateY(1.5px) scaleY(0.92) scaleX(1.06);
+  }
+  83% {
+    transform: translateY(-15px) scaleY(1.06) scaleX(0.96);
+  }
+  91% {
+    transform: translateY(1.5px) scaleY(0.95) scaleX(1.03);
+  }
+  96% {
+    transform: translateY(-1px) scaleY(1.01) scaleX(0.99);
+  }
+}
+
+@keyframes splashDustFloat {
+  0%,
+  100% {
+    transform: translate(0px, 0px) scale(0.8);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translate(6px, -20px) scale(1.25);
+    opacity: 0.9;
+  }
+}
+
+.anim-splash-breath {
+  animation: heroIdleBreath 3.2s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.anim-splash-rabbit-hop {
+  animation: splashRabbitHop 4.6s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.anim-splash-dust {
+  animation: splashDustFloat 3.8s ease-in-out infinite;
+}
+
+@keyframes spendFloatDown {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -6px) scale(0.85);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, 0px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.95);
+  }
+}
+
+.anim-spend-float {
+  animation: spendFloatDown 0.95s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Ornate Metallic Royal Podium Cards */
+.podium-card-gold {
+  background: linear-gradient(180deg, rgba(46, 35, 18, 0.94) 0%, rgba(15, 20, 31, 0.97) 55%, rgba(9, 13, 21, 0.99) 100%);
+  border: 1px solid rgba(229, 184, 75, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(254, 243, 199, 0.28),
+    0 12px 28px rgba(0, 0, 0, 0.62);
+}
+
+.podium-card-silver {
+  background: linear-gradient(180deg, rgba(82, 95, 117, 0.88) 0%, rgba(36, 44, 58, 0.94) 55%, rgba(16, 21, 31, 0.98) 100%);
+  border: 1.5px solid #cbd5e1;
+  box-shadow:
+    inset 0 1px 0 rgba(248, 250, 252, 0.62),
+    inset 0 -2px 8px rgba(15, 23, 42, 0.85),
+    0 10px 24px rgba(0, 0, 0, 0.65);
+}
+
+.podium-card-bronze {
+  background: linear-gradient(180deg, rgba(112, 66, 34, 0.9) 0%, rgba(56, 32, 17, 0.95) 55%, rgba(22, 13, 8, 0.98) 100%);
+  border: 1.5px solid #d97706;
+  box-shadow:
+    inset 0 1px 0 rgba(253, 213, 165, 0.5),
+    inset 0 -2px 8px rgba(15, 8, 4, 0.88),
+    0 10px 24px rgba(0, 0, 0, 0.65);
+}
