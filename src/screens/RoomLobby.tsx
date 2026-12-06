@@ -23,6 +23,7 @@ export const RoomLobby: React.FC<{
   onlinePlayers?: OnlinePlayer[];
   onBack: () => void;
   onLaunchMatch: (room: GameRoom) => void;
+  onRoomActive?: (room: GameRoom) => void;
   onNotify: (msg: string) => void;
 }> = ({
   progress,
@@ -31,6 +32,7 @@ export const RoomLobby: React.FC<{
   onlinePlayers = [],
   onBack,
   onLaunchMatch,
+  onRoomActive,
   onNotify,
 }) => {
   const [room, setRoom] = useState<GameRoom | null>(initialRoom);
@@ -40,6 +42,20 @@ export const RoomLobby: React.FC<{
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const onLaunchRef = useRef(onLaunchMatch);
   onLaunchRef.current = onLaunchMatch;
+  const onRoomActiveRef = useRef(onRoomActive);
+  onRoomActiveRef.current = onRoomActive;
+
+  useEffect(() => {
+    if (initialRoom && initialRoom.code !== room?.code) {
+      setRoom(initialRoom);
+    }
+  }, [initialRoom, room?.code]);
+
+  useEffect(() => {
+    if (room?.code) {
+      onRoomActiveRef.current?.(room);
+    }
+  }, [room]);
 
   useEffect(() => {
     if (!room?.code) return;

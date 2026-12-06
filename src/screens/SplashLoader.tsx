@@ -399,6 +399,9 @@ export const SplashLoader: React.FC<{
         <p className="text-center text-[11px] leading-tight text-amber-100/90 font-medium px-2 min-h-[24px] flex items-center justify-center">
           {TIPS[tipIndex]}
         </p>
+        <p className="text-center text-[9.5px] font-semibold tracking-[0.18em] text-[#DAB36C]/80 uppercase">
+          Built by Nihal Pawar
+        </p>
       </div>
     </div>
   );

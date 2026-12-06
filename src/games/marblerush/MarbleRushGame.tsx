@@ -535,7 +535,7 @@ export const MarbleRushGame: React.FC<GameComponentProps> = ({
         currentRoom &&
         !physics.ended &&
         currentRoom.marbleRushMatch &&
-        now - lastRoomSyncRef.current > 65
+        now - lastRoomSyncRef.current > 105
       ) {
         lastRoomSyncRef.current = now;
         const pkt = physics.exportHumanPacket();

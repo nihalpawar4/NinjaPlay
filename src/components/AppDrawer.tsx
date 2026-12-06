@@ -4,9 +4,9 @@ import { PlayerProgress, ThemeId } from '../types/game';
 import { AvatarSvg } from '../assets/svg/AnimalAvatars';
 import {
   ChestIcon,
+  CrownIcon,
   GemIcon,
   MapCompassIcon,
-  PadlockIcon,
   QuestScrollIcon,
   SoundIcon,
   SpinWheelIcon,
@@ -14,6 +14,12 @@ import {
   StreakCalendarIcon,
   TrophyIcon,
 } from '../assets/svg/Icons';
+import {
+  getPlayPassShortBadgeLabel,
+  hasGoldPassCrest,
+  isPlayPassActive,
+} from '../services/playPassService';
+import { PlayPassCrestBadge } from './PlayPassModal';
 import { THEME_CATALOG } from '../theme/ThemeProvider';
 import { useGameContext } from '../context/GameContext';
 import { usePwaInstall } from '../hooks/usePwaInstall';
@@ -46,6 +52,7 @@ export const AppDrawer: React.FC<{
   onOpenShopThemes?: () => void;
   onOpenInstallApp?: () => void;
   onOpenLandingPage?: () => void;
+  onOpenPlayPass?: () => void;
   onToggleSound: () => void;
   onSignOut?: () => void;
 }> = ({
@@ -59,12 +66,14 @@ export const AppDrawer: React.FC<{
   onOpenShopThemes,
   onOpenInstallApp,
   onOpenLandingPage,
+  onOpenPlayPass,
   onToggleSound,
   onSignOut,
 }) => {
   const { setActiveTheme } = useGameContext();
   const { isStandalone, installLabel } = usePwaInstall();
   const [entered, setEntered] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [spinCooldownMs, setSpinCooldownMs] = useState(() =>
     getSpinCooldownRemainingMs(progress)
   );
@@ -75,6 +84,7 @@ export const AppDrawer: React.FC<{
   useEffect(() => {
     const raf = window.requestAnimationFrame(() => setEntered(true));
     const timer = window.setInterval(() => {
+      setNowMs(Date.now());
       setSpinCooldownMs(getSpinCooldownRemainingMs(progress));
       setBoxCooldownMs(getDailyBoxCooldownRemainingMs(progress));
     }, 1000);
@@ -83,6 +93,9 @@ export const AppDrawer: React.FC<{
       window.clearInterval(timer);
     };
   }, [progress]);
+
+  const passBadgeLabel = getPlayPassShortBadgeLabel(progress.playPass, nowMs);
+  const passActive = isPlayPassActive(progress.playPass, nowMs);
 
   const streakReady = canClaimStreakToday(progress);
   const dailyBoxReady = canClaimDailyBox(progress);
@@ -126,9 +139,12 @@ export const AppDrawer: React.FC<{
                 <AvatarSvg avatarId={progress.avatarId} />
               </div>
               <div className="min-w-0">
-                <p className="font-display font-black text-xl text-white leading-none truncate">
-                  {progress.playerName}
-                </p>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <p className="font-display font-black text-xl text-white leading-none truncate">
+                    {progress.playerName}
+                  </p>
+                  {hasGoldPassCrest(progress.playPass, nowMs) && <PlayPassCrestBadge compact />}
+                </div>
                 <p className="text-[11px] font-extrabold text-amber-300 mt-0.5 truncate">
                   {rank.title}
                 </p>
@@ -277,9 +293,33 @@ export const AppDrawer: React.FC<{
               </span>
             </div>
             <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[9px] font-black text-sky-200 shrink-0">
-              120 LV
+              150 LV
             </span>
           </button>
+
+          {onOpenPlayPass && (
+            <button
+              type="button"
+              onClick={() => runAction(onOpenPlayPass)}
+              className="w-full rounded-2xl bg-gradient-to-r from-[#2A1E0C]/90 via-slate-900/90 to-[#1F1709]/90 border border-[#DAB36C]/50 hover:border-[#FDE68A] p-2.5 flex items-center justify-between gap-2 transition hover:scale-[1.01] active:scale-[0.98]"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CrownIcon className="w-7 h-7 shrink-0" />
+                <span className="font-display font-bold text-base tracking-wide text-[#FDE68A] truncate">
+                  PLAY PASS
+                </span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[9px] font-black tracking-wider shrink-0 tabular-nums ${
+                  passActive
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-[#2A1F10] border border-[#DAB36C]/55 text-[#FDE68A]'
+                }`}
+              >
+                {passBadgeLabel ?? '20–33% OFF'}
+              </span>
+            </button>
+          )}
 
           {/* Compact 4-Pill Scenic Theme Switcher */}
           <div className="rounded-2xl bg-slate-900/80 border border-white/10 p-2.5 space-y-2">
@@ -322,7 +362,13 @@ export const AppDrawer: React.FC<{
                         {THEME_SHORT_LABELS[theme.id]}
                       </span>
                     </span>
-                    {!owned && <PadlockIcon className="w-3 h-3 shrink-0 opacity-85" />}
+                    {!owned && (
+                      <span className="text-[9px] font-black text-amber-300/90 shrink-0 tabular-nums">
+                        {theme.price >= 1000
+                          ? `${(theme.price / 1000).toFixed(theme.price % 1000 === 0 ? 0 : 1)}K`
+                          : theme.price}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -380,7 +426,12 @@ export const AppDrawer: React.FC<{
                   onClick={() => runAction(onOpenLandingPage)}
                   className="w-full rounded-2xl bg-slate-900/80 border border-white/10 hover:border-amber-300/50 py-2 px-3 flex items-center justify-between text-xs font-extrabold text-slate-300 hover:text-amber-200 transition"
                 >
-                  <span>Back to Home Page</span>
+                  <div className="text-left">
+                    <span className="block">Back to Home Page</span>
+                    <span className="block text-[10px] font-semibold text-slate-400">
+                      Landing Page / Download
+                    </span>
+                  </div>
                   <span className="text-amber-300">&rarr;</span>
                 </button>
               )}
@@ -400,6 +451,10 @@ export const AppDrawer: React.FC<{
               SIGN OUT
             </button>
           )}
+
+          <p className="pt-2 text-center text-[10px] font-semibold tracking-wider text-slate-400/85">
+            NinjaPlay v1.0 &bull; Built by Nihal Pawar
+          </p>
         </div>
       </aside>
     </div>

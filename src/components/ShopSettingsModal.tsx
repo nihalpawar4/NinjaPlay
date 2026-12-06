@@ -17,7 +17,7 @@ import { RealisticLootBoxModel } from './RoyalBoxArt';
 import { BoxOpeningModal } from './BoxOpeningModal';
 import { GemStoreGrid } from './GemStoreGrid';
 import { THEME_CATALOG } from '../theme/ThemeProvider';
-import { CheckCircleIcon, GearIcon, GemIcon, PadlockIcon, SoundIcon } from '../assets/svg/Icons';
+import { CheckCircleIcon, GearIcon, GemIcon, SoundIcon } from '../assets/svg/Icons';
 import { BOX_COSTS, rollSurpriseBox } from '../engine/rewardsEngine';
 import { AuthAccountStatus, backend } from '../services/backend';
 import { ShopModalTab } from '../screens/HomeHub';
@@ -268,6 +268,7 @@ export const ShopSettingsModal: React.FC<{
               <div className="grid grid-cols-2 gap-2.5">
                 {HERO_CATALOG.map((hero) => {
                   const owned = progress.unlockedHeroes.includes(hero.id);
+                  const permOwned = (progress.permanentHeroes ?? ['kaze']).includes(hero.id);
                   const equipped = progress.equippedHero === hero.id;
                   return (
                     <button
@@ -305,7 +306,7 @@ export const ShopSettingsModal: React.FC<{
                         </span>
                       ) : owned ? (
                         <span className="px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-600 text-[10px] font-bold text-amber-200">
-                          OWNED &bull; 360&deg; VIEW
+                          {permOwned ? 'OWNED • 360° VIEW' : 'PASS ACTIVE'}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
@@ -324,6 +325,7 @@ export const ShopSettingsModal: React.FC<{
               <div className="grid grid-cols-2 gap-2.5">
                 {PET_CATALOG.map((pet) => {
                   const owned = progress.unlockedPets.includes(pet.id);
+                  const permOwned = (progress.permanentPets ?? ['rabbit']).includes(pet.id);
                   const equipped = progress.equippedPet === pet.id;
                   return (
                     <button
@@ -363,7 +365,7 @@ export const ShopSettingsModal: React.FC<{
                         </span>
                       ) : owned ? (
                         <span className="px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-600 text-[10px] font-bold text-amber-200">
-                          OWNED &bull; PREVIEW
+                          {permOwned ? 'OWNED • PREVIEW' : 'PASS ACTIVE'}
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
@@ -541,11 +543,6 @@ export const ShopSettingsModal: React.FC<{
                         >
                           <div className="relative w-12 h-12 rounded-full border-2 border-amber-300/70 overflow-hidden mb-1">
                             <AvatarSvg avatarId={av.id} />
-                            {!owned && (
-                              <div className="absolute inset-0 bg-slate-950/60 flex items-center justify-center">
-                                <PadlockIcon className="w-4 h-4" />
-                              </div>
-                            )}
                           </div>
                           <span className="text-[10px] font-bold text-white truncate w-full">
                             {av.name.split(' ')[0]}

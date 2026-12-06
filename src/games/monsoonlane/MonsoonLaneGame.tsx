@@ -160,7 +160,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
     backend.publishPresence(activeProgress, 'Monsoon Lane');
   }, [activeProgress]);
 
-  // Subscribe to Room updates (15 Hz multiplayer rival ghosts)
+  // Subscribe to Room updates (8-10 Hz multiplayer rival ghosts + 2v2 team win detection)
   useEffect(() => {
     if (!initialRoom?.code) return;
     const unsub = backend.subscribeRoom(initialRoom.code, (updated) => {
@@ -177,7 +177,11 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         engineRef.current &&
         !outcomeLockedRef.current
       ) {
-        engineRef.current.forceExternalFinish(false);
+        const isTeam2v2 = updated.roomFormat === 'team_2v2';
+        const myTeam = updated.players.find((p) => p.id === activeProgress.playerId)?.team;
+        const winnerTeam = updated.players.find((p) => p.id === match.winnerId)?.team;
+        const wonByTeammate = Boolean(isTeam2v2 && myTeam && winnerTeam && myTeam === winnerTeam);
+        engineRef.current.forceExternalFinish(wonByTeammate);
       }
     });
     return unsub;
@@ -413,7 +417,7 @@ export const MonsoonLaneGame: React.FC<GameComponentProps> = ({
         currentRoom &&
         !eng.ended &&
         currentRoom.monsoonLaneMatch &&
-        now - lastRoomSyncRef.current > 65
+        now - lastRoomSyncRef.current > 105
       ) {
         lastRoomSyncRef.current = now;
         const pkt = eng.exportPacket(

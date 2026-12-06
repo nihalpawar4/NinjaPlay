@@ -82,12 +82,29 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (req.mode === 'navigate') {
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.status === 200 && res.type === 'basic') {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/', copy).catch(() => {}));
+          }
+          return res;
+        })
+        .catch(async () => {
+          const cache = await caches.open(CACHE_NAME);
+          return (await cache.match(req)) || (await cache.match('/')) || Response.error();
+        })
+    );
+    return;
+  }
+
   const isStaticAsset =
     parsedUrl.pathname.startsWith('/icons/') ||
     parsedUrl.pathname.startsWith('/assets/') ||
     parsedUrl.pathname.startsWith('/art/') ||
-    parsedUrl.pathname === '/manifest.webmanifest' ||
-    req.mode === 'navigate';
+    parsedUrl.pathname === '/manifest.webmanifest';
 
   if (!isStaticAsset) return;
 

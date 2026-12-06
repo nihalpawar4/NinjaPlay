@@ -577,6 +577,16 @@ export interface ProceduralLevel {
   bonusGemNumbers: number[];
 }
 
+export type PlayPassType = 'none' | 'welcome_trial' | 'day' | 'week';
+
+export interface PlayPassData {
+  type: PlayPassType;
+  startedAt: number;
+  expiresAt: number;
+  trialUsed: boolean;
+  trialExpiredHandled: boolean;
+}
+
 export interface DailyQuest {
   id: string;
   title: string;
@@ -627,6 +637,10 @@ export interface PlayerProgress {
   email?: string | null;
   authProvider?: 'email' | 'google' | string;
   wishlist?: Record<string, boolean>;
+  playPass?: PlayPassData;
+  permanentHeroes?: HeroId[];
+  permanentPets?: PetId[];
+  permanentThemes?: ThemeId[];
 }
 
 export interface OnlinePlayer {
@@ -653,6 +667,8 @@ export interface OnlinePlayer {
   email?: string | null;
   authProvider?: 'email' | 'google' | string;
   wishlist?: Record<string, boolean>;
+  hasActivePass?: boolean;
+  playPassType?: PlayPassType;
 }
 
 export interface RoomParticipant {

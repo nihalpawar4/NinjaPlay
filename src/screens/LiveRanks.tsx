@@ -8,6 +8,8 @@ import { RollingCounter } from '../components/RollingCounter';
 import { useFlyingGems } from '../components/FlyingGemsOverlay';
 import { getGemBalance, subscribeGemLedger } from '../services/gemLedger';
 import { backend } from '../services/backend';
+import { hasGoldPassCrest } from '../services/playPassService';
+import { PlayPassCrestBadge } from '../components/PlayPassModal';
 import { sfx } from '../utils/sfx';
 
 type RankFilter = 'global' | GameId;
@@ -143,6 +145,7 @@ export const LiveRanks: React.FC<{
         marbleRushWins: progress.marbleRushWins ?? p.marbleRushWins ?? 0,
         marbleRushBestTimeSec: progress.marbleRushBestTimeSec ?? p.marbleRushBestTimeSec,
         gems: trueGems,
+        hasActivePass: hasGoldPassCrest(progress.playPass),
       };
     });
 
@@ -154,6 +157,7 @@ export const LiveRanks: React.FC<{
         level: progress.level,
         wins: progress.wins,
         gems: trueGems,
+        hasActivePass: hasGoldPassCrest(progress.playPass),
         status: 'Home Hub',
         favoriteGame: 'bingo25',
         stackStormWins: progress.stackStormWins ?? 0,
@@ -429,10 +433,15 @@ export const LiveRanks: React.FC<{
                     </div>
 
                     <div className="min-w-0">
-                      <p className="font-sans font-extrabold text-sm text-white truncate">
-                        {isSelf ? progress.playerName : p.name}
-                        {isSelf ? ' (You)' : ''}
-                      </p>
+                      <div className="flex items-center gap-1 min-w-0">
+                        <p className="font-sans font-extrabold text-sm text-white truncate">
+                          {isSelf ? progress.playerName : p.name}
+                          {isSelf ? ' (You)' : ''}
+                        </p>
+                        {(isSelf ? hasGoldPassCrest(progress.playPass) : p.hasActivePass) && (
+                          <PlayPassCrestBadge compact />
+                        )}
+                      </div>
                       <span className="inline-flex items-center gap-1.5 mt-0.5 px-2.5 py-0.5 rounded-full bg-slate-900/90 border border-amber-300/25 text-[10px] font-bold text-emerald-300">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                         {p.status}
@@ -548,13 +557,16 @@ export const LiveRanks: React.FC<{
                       </div>
 
                       {/* Ivory Name */}
-                      <span
-                        className={`mt-2 font-sans font-extrabold text-white truncate w-full leading-tight ${
-                          rank === 1 ? 'text-[13px]' : 'text-[12px]'
-                        }`}
-                      >
-                        {entry.name}
-                      </span>
+                      <div className="mt-2 flex items-center justify-center gap-1 w-full min-w-0">
+                        <span
+                          className={`font-sans font-extrabold text-white truncate leading-tight ${
+                            rank === 1 ? 'text-[13px]' : 'text-[12px]'
+                          }`}
+                        >
+                          {entry.name}
+                        </span>
+                        {entry.hasActivePass && <PlayPassCrestBadge compact />}
+                      </div>
 
                       {/* Trophy SVG + Wins */}
                       <div className="mt-1 inline-flex items-center justify-center gap-1 text-[11px] font-bold text-amber-200 tabular-nums">
@@ -599,10 +611,13 @@ export const LiveRanks: React.FC<{
                         </div>
                       </div>
                       <div className="min-w-0">
-                        <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
-                          {entry.name}
-                          {entry.isSelf ? ' (You)' : ''}
-                        </p>
+                        <div className="flex items-center gap-1 min-w-0">
+                          <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
+                            {entry.name}
+                            {entry.isSelf ? ' (You)' : ''}
+                          </p>
+                          {entry.hasActivePass && <PlayPassCrestBadge compact />}
+                        </div>
                         <p className="text-[11px] font-semibold text-slate-300/85 tabular-nums leading-tight mt-0.5">
                           {metricWins} Wins
                         </p>
@@ -646,9 +661,12 @@ export const LiveRanks: React.FC<{
                   </div>
                 </div>
                 <div className="min-w-0">
-                  <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
-                    {progress.playerName} (You)
-                  </p>
+                  <div className="flex items-center gap-1 min-w-0">
+                    <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
+                      {progress.playerName} (You)
+                    </p>
+                    {hasGoldPassCrest(progress.playPass) && <PlayPassCrestBadge compact />}
+                  </div>
                   <p className="text-[11px] font-semibold text-emerald-200/85 tabular-nums leading-tight mt-0.5">
                     {selfMetricWins} Wins
                   </p>

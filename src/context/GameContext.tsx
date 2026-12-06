@@ -2,6 +2,12 @@ import React, { createContext, useCallback, useContext, useEffect, useRef } from
 import { HeroId, PetId, PlayerProgress, ThemeId } from '../types/game';
 import { getHeroMeta, getPetMeta } from '../data/catalog';
 import { THEME_CATALOG } from '../theme/ThemeProvider';
+import {
+  isWelcomeTrialActive,
+  normalizePermanentHeroes,
+  normalizePermanentPets,
+  normalizePermanentThemes,
+} from '../services/playPassService';
 import { sfx } from '../utils/sfx';
 import {
   FlyingGemVariant,
@@ -145,13 +151,20 @@ export const GameProvider: React.FC<{
       return { ok: false, message: `Need ${meta.price} Gems to unlock ${meta.name}` };
     }
     sfx.chestOpen();
-    updateProgress((prev) => ({
-      ...prev,
-      unlockedHeroes: prev.unlockedHeroes.includes(heroId)
-        ? prev.unlockedHeroes
-        : [...prev.unlockedHeroes, heroId],
-      equippedHero: heroId,
-    }));
+    updateProgress((prev) => {
+      const inTrial = isWelcomeTrialActive(prev.playPass);
+      const nextPerm = inTrial
+        ? normalizePermanentHeroes(prev.permanentHeroes)
+        : normalizePermanentHeroes([...(prev.permanentHeroes ?? []), heroId]);
+      return {
+        ...prev,
+        permanentHeroes: nextPerm,
+        unlockedHeroes: prev.unlockedHeroes.includes(heroId)
+          ? prev.unlockedHeroes
+          : [...prev.unlockedHeroes, heroId],
+        equippedHero: heroId,
+      };
+    });
     const msg = `Unlocked & equipped ${meta.name}!`;
     onNotify?.(msg);
     return { ok: true, message: msg };
@@ -176,13 +189,20 @@ export const GameProvider: React.FC<{
       return { ok: false, message: `Need ${meta.price} Gems to unlock ${meta.name}` };
     }
     sfx.chestOpen();
-    updateProgress((prev) => ({
-      ...prev,
-      unlockedPets: prev.unlockedPets.includes(petId)
-        ? prev.unlockedPets
-        : [...prev.unlockedPets, petId],
-      equippedPet: petId,
-    }));
+    updateProgress((prev) => {
+      const inTrial = isWelcomeTrialActive(prev.playPass);
+      const nextPerm = inTrial
+        ? normalizePermanentPets(prev.permanentPets)
+        : normalizePermanentPets([...(prev.permanentPets ?? []), petId]);
+      return {
+        ...prev,
+        permanentPets: nextPerm,
+        unlockedPets: prev.unlockedPets.includes(petId)
+          ? prev.unlockedPets
+          : [...prev.unlockedPets, petId],
+        equippedPet: petId,
+      };
+    });
     const msg = `Unlocked & equipped ${meta.name}!`;
     onNotify?.(msg);
     return { ok: true, message: msg };
@@ -212,13 +232,20 @@ export const GameProvider: React.FC<{
       return { ok: false, message: `Need ${meta.price.toLocaleString()} Gems to unlock ${meta.name}` };
     }
     sfx.chestOpen();
-    updateProgress((prev) => ({
-      ...prev,
-      unlockedThemes: prev.unlockedThemes.includes(themeId)
-        ? prev.unlockedThemes
-        : [...prev.unlockedThemes, themeId],
-      activeTheme: themeId,
-    }));
+    updateProgress((prev) => {
+      const inTrial = isWelcomeTrialActive(prev.playPass);
+      const nextPerm = inTrial
+        ? normalizePermanentThemes(prev.permanentThemes)
+        : normalizePermanentThemes([...(prev.permanentThemes ?? []), themeId]);
+      return {
+        ...prev,
+        permanentThemes: nextPerm,
+        unlockedThemes: prev.unlockedThemes.includes(themeId)
+          ? prev.unlockedThemes
+          : [...prev.unlockedThemes, themeId],
+        activeTheme: themeId,
+      };
+    });
     const msg = `Unlocked & activated ${meta.name}!`;
     onNotify?.(msg);
     return { ok: true, message: msg };

@@ -21,6 +21,7 @@ export interface GemTxResult {
 }
 
 type LedgerListener = (balance: number) => void;
+type TxObserver = (tx: GemTxResult) => void;
 
 interface LedgerMemory {
   initialized: boolean;
@@ -28,6 +29,7 @@ interface LedgerMemory {
   txIds: string[];
   txSet: Set<string>;
   listeners: Set<LedgerListener>;
+  txObservers: Set<TxObserver>;
 }
 
 const state: LedgerMemory = {
@@ -36,6 +38,7 @@ const state: LedgerMemory = {
   txIds: [],
   txSet: new Set<string>(),
   listeners: new Set<LedgerListener>(),
+  txObservers: new Set<TxObserver>(),
 };
 
 function getStorage(): Storage | null {
@@ -171,6 +174,11 @@ function notifyListeners(): void {
   state.listeners.forEach((cb) => cb(current));
 }
 
+function notifyTxObservers(tx: GemTxResult): void {
+  if (!tx.applied) return;
+  state.txObservers.forEach((cb) => cb(tx));
+}
+
 export function getGemBalance(): number {
   ensureInitialized();
   return state.balance;
@@ -258,7 +266,7 @@ export function debitGems(amount: number, reason: string, txId?: string): GemTxR
   persistBalance(state.balance);
   notifyListeners();
 
-  return {
+  const res: GemTxResult = {
     ok: true,
     applied: true,
     balance: state.balance,
@@ -267,6 +275,8 @@ export function debitGems(amount: number, reason: string, txId?: string): GemTxR
     txId,
     duplicate: false,
   };
+  notifyTxObservers(res);
+  return res;
 }
 
 /**
@@ -293,7 +303,7 @@ export function creditGems(amount: number, reason: string, txId?: string): GemTx
   persistBalance(state.balance);
   notifyListeners();
 
-  return {
+  const res: GemTxResult = {
     ok: true,
     applied: true,
     balance: state.balance,
@@ -301,6 +311,16 @@ export function creditGems(amount: number, reason: string, txId?: string): GemTx
     reason,
     txId,
     duplicate: false,
+  };
+  notifyTxObservers(res);
+  return res;
+}
+
+export function subscribeGemTransactions(cb: TxObserver): () => void {
+  ensureInitialized();
+  state.txObservers.add(cb);
+  return () => {
+    state.txObservers.delete(cb);
   };
 }
 

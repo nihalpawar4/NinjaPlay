@@ -10,10 +10,33 @@ import {
   updateProfile,
   User,
 } from 'firebase/auth';
-import { get, onValue, ref, remove, set } from 'firebase/database';
+import {
+  get,
+  onValue,
+  ref,
+  remove,
+  runTransaction,
+  serverTimestamp,
+  set,
+  update,
+} from 'firebase/database';
 import { auth, googleProvider, rtdb } from '../firebase/firebaseConfig';
-import { AuthGateStatus, AvatarId, PlayerProgress } from '../types/game';
+import { AuthGateStatus, AvatarId, PlayPassData, PlayerProgress } from '../types/game';
 import { setLedgerBalance } from './gemLedger';
+import {
+  ALL_HERO_IDS,
+  ALL_PET_IDS,
+  ALL_THEME_IDS,
+  PLAY_PASS_PLANS,
+  POST_TRIAL_STARTER_GEMS,
+  WELCOME_TRIAL_DURATION_MS,
+  WELCOME_TRIAL_GEMS,
+  createPaidPlayPass,
+  isWelcomeTrialActive,
+  normalizePermanentHeroes,
+  normalizePermanentPets,
+  normalizePermanentThemes,
+} from './playPassService';
 
 export interface AuthGateSnapshot {
   status: AuthGateStatus;
@@ -259,6 +282,16 @@ export async function completeNicknameSetup(params: {
   const providerId = activeUser.providerData?.[0]?.providerId ?? '';
   const authProvider = providerId.includes('google') ? 'google' : 'email';
 
+  const now = Date.now();
+  const welcomeExpiresAt = now + WELCOME_TRIAL_DURATION_MS;
+  const welcomePlayPass: PlayPassData = {
+    type: 'welcome_trial',
+    startedAt: now,
+    expiresAt: welcomeExpiresAt,
+    trialUsed: true,
+    trialExpiredHandled: false,
+  };
+
   const nextProgress: PlayerProgress = {
     ...starterProgress,
     playerId: activeUser.uid,
@@ -266,12 +299,16 @@ export async function completeNicknameSetup(params: {
     avatarId,
     unlockedAvatars: [avatarId],
     equippedHero: 'kaze',
-    unlockedHeroes: ['kaze'],
+    unlockedHeroes: [...ALL_HERO_IDS],
     equippedPet: 'rabbit',
-    unlockedPets: ['rabbit'],
-    unlockedThemes: ['sunlit-courtyard'],
+    unlockedPets: [...ALL_PET_IDS],
+    unlockedThemes: [...ALL_THEME_IDS],
     activeTheme: 'sunlit-courtyard',
-    gems: 120,
+    permanentHeroes: ['kaze'],
+    permanentPets: ['rabbit'],
+    permanentThemes: ['sunlit-courtyard'],
+    playPass: welcomePlayPass,
+    gems: WELCOME_TRIAL_GEMS,
     email: activeUser.email ?? null,
     authProvider,
     wishlist: {},
@@ -283,12 +320,20 @@ export async function completeNicknameSetup(params: {
     ...nextProgress,
     nickname: cleanName,
     nicknameSlug: slug,
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
 
   const initialUserDoc = {
     profile: profilePayload,
     wishlist: {},
+    playPass: {
+      type: 'welcome_trial',
+      startedAt: serverTimestamp(),
+      grantedAt: now,
+      expiresAt: welcomeExpiresAt,
+      trialUsed: true,
+      trialExpiredHandled: false,
+    },
   };
 
   const userPath = `users/${activeUser.uid}`;
@@ -311,6 +356,8 @@ export async function completeNicknameSetup(params: {
     wins: nextProgress.wins,
     totalWins: nextProgress.wins,
     gems: nextProgress.gems,
+    hasActivePass: true,
+    playPassType: 'welcome_trial',
     favoriteGame: 'bingo25',
     stackStormWins: 0,
     stackStormBestHeightM: 0,
@@ -344,13 +391,25 @@ export async function readUserGateData(user: User): Promise<AuthGateSnapshot> {
     return { status: 'signed_out', user: null, rawProfile: null, wishlist: {} };
   }
   try {
-    const [profileSnap, wishlistSnap] = await Promise.all([
+    const [profileSnap, wishlistSnap, playPassSnap] = await Promise.all([
       get(ref(rtdb, `users/${user.uid}/profile`)),
       get(ref(rtdb, `users/${user.uid}/wishlist`)),
+      get(ref(rtdb, `users/${user.uid}/playPass`)),
     ]);
     const rawProfile = profileSnap.exists()
-      ? (profileSnap.val() as Record<string, unknown>)
+      ? ({ ...(profileSnap.val() as Record<string, unknown>) } as Record<string, unknown>)
       : null;
+    if (rawProfile && playPassSnap.exists()) {
+      const pp = playPassSnap.val() as Record<string, unknown>;
+      const fallbackStart = Number(pp.grantedAt ?? pp.startedAt ?? Date.now());
+      rawProfile.playPass = {
+        type: (pp.type as PlayPassData['type']) ?? 'none',
+        startedAt: typeof pp.startedAt === 'number' ? pp.startedAt : fallbackStart,
+        expiresAt: Number(pp.expiresAt ?? 0),
+        trialUsed: Boolean(pp.trialUsed),
+        trialExpiredHandled: Boolean(pp.trialExpiredHandled),
+      };
+    }
     const rawNickname =
       typeof rawProfile?.nickname === 'string'
         ? rawProfile.nickname.trim()
@@ -450,4 +509,221 @@ export async function signOutUserSession(): Promise<void> {
   }
   await signOut(auth).catch(() => {});
   clearClientSessionStorage();
+}
+
+function pruneLedgerTxMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object') return {};
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter((entry): entry is [string, number] => typeof entry[1] === 'number')
+    .sort((a, b) => a[1] - b[1])
+    .slice(-40);
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Atomically mirrors a single unique Gem credit/debit to RTDB via runTransaction,
+ * guarding against duplicate txIds and negative Gem balances.
+ */
+export async function syncRtdbGemTransaction(params: {
+  uid: string;
+  delta: number;
+  txId?: string;
+}): Promise<{ ok: boolean; gems?: number }> {
+  const { uid, delta, txId } = params;
+  const activeUser = auth.currentUser;
+  if (!uid || !activeUser || activeUser.uid !== uid || delta === 0) {
+    return { ok: false };
+  }
+  try {
+    await activeUser.getIdToken();
+    const txRes = await runTransaction(ref(rtdb, `users/${uid}`), (cur) => {
+      if (!cur || typeof cur !== 'object' || !cur.profile) return cur;
+      const ledgerTxs = pruneLedgerTxMap(cur.ledgerTxs);
+      const safeTxKey = txId ? txId.replace(/[.#$[\]/]/g, '_') : '';
+      if (safeTxKey && ledgerTxs[safeTxKey]) {
+        return cur;
+      }
+      const curGems = Math.max(0, Math.floor(Number(cur.profile.gems ?? 0)));
+      if (delta < 0 && curGems + delta < 0) {
+        return undefined;
+      }
+      const nextGems = Math.max(0, curGems + Math.round(delta));
+      cur.profile.gems = nextGems;
+      cur.profile.updatedAt = Date.now();
+      if (safeTxKey) {
+        ledgerTxs[safeTxKey] = Date.now();
+        cur.ledgerTxs = ledgerTxs;
+      }
+      return cur;
+    });
+    const finalGems = txRes.snapshot.val()?.profile?.gems;
+    if (txRes.committed && typeof finalGems === 'number') {
+      await update(ref(rtdb, `leaderboard/${uid}`), {
+        gems: finalGems,
+        updatedAt: Date.now(),
+      }).catch(() => {});
+      return { ok: true, gems: finalGems };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Atomically expires an active Welcome Trial (resetting Gems to 100 and reverting
+ * unowned items to permanent inventory once) or a Paid Play Pass (preserving earned Gems).
+ */
+export async function expirePlayPassInRtdb(uid: string): Promise<{
+  expired: boolean;
+  wasWelcomeTrial: boolean;
+  gems?: number;
+}> {
+  const activeUser = auth.currentUser;
+  if (!uid || !activeUser || activeUser.uid !== uid) {
+    return { expired: false, wasWelcomeTrial: false };
+  }
+  let wasWelcome = false;
+  try {
+    await activeUser.getIdToken();
+    const txRes = await runTransaction(ref(rtdb, `users/${uid}`), (cur) => {
+      if (!cur || typeof cur !== 'object' || !cur.profile) return cur;
+      const curPass = (cur.playPass ?? cur.profile.playPass) as Record<string, unknown> | undefined;
+      if (!curPass || curPass.type === 'none') return;
+      const exp = Number(curPass.expiresAt ?? 0);
+      if (Number.isFinite(exp) && Date.now() < exp) return;
+
+      wasWelcome = curPass.type === 'welcome_trial';
+      const permH = normalizePermanentHeroes(cur.profile.permanentHeroes);
+      const permP = normalizePermanentPets(cur.profile.permanentPets);
+      const permT = normalizePermanentThemes(cur.profile.permanentThemes);
+
+      const safeHero = permH.includes(cur.profile.equippedHero) ? cur.profile.equippedHero : 'kaze';
+      const safePet = permP.includes(cur.profile.equippedPet) ? cur.profile.equippedPet : 'rabbit';
+      const safeTheme = permT.includes(cur.profile.activeTheme)
+        ? cur.profile.activeTheme
+        : 'sunlit-courtyard';
+
+      const expiredDoc: PlayPassData = {
+        type: 'none',
+        startedAt: Number(curPass.startedAt ?? curPass.grantedAt ?? Date.now()),
+        expiresAt: 0,
+        trialUsed: true,
+        trialExpiredHandled: true,
+      };
+
+      cur.playPass = expiredDoc;
+      cur.profile.playPass = expiredDoc;
+      cur.profile.permanentHeroes = permH;
+      cur.profile.permanentPets = permP;
+      cur.profile.permanentThemes = permT;
+      cur.profile.unlockedHeroes = permH;
+      cur.profile.unlockedPets = permP;
+      cur.profile.unlockedThemes = permT;
+      cur.profile.equippedHero = safeHero;
+      cur.profile.equippedPet = safePet;
+      cur.profile.activeTheme = safeTheme;
+      if (wasWelcome && !curPass.trialExpiredHandled) {
+        cur.profile.gems = POST_TRIAL_STARTER_GEMS;
+      }
+      cur.profile.updatedAt = Date.now();
+      return cur;
+    });
+
+    if (!txRes.committed) {
+      return { expired: false, wasWelcomeTrial: wasWelcome };
+    }
+    const finalGems = Number(txRes.snapshot.val()?.profile?.gems ?? POST_TRIAL_STARTER_GEMS);
+    await update(ref(rtdb, `leaderboard/${uid}`), {
+      gems: finalGems,
+      hasActivePass: false,
+      playPassType: 'none',
+      updatedAt: Date.now(),
+    }).catch(() => {});
+    return { expired: true, wasWelcomeTrial: wasWelcome, gems: finalGems };
+  } catch {
+    return { expired: false, wasWelcomeTrial: false };
+  }
+}
+
+/**
+ * Atomically deducts Gems via RTDB runTransaction to activate a 1-Day or 1-Week Play Pass.
+ * Blocks purchases while the free 10-minute Welcome Trial is active.
+ */
+export async function purchasePlayPassInRtdb(params: {
+  uid: string;
+  planId: 'day' | 'week';
+  txId: string;
+}): Promise<{ ok: boolean; error?: string; playPass?: PlayPassData; gems?: number }> {
+  const { uid, planId, txId } = params;
+  const activeUser = auth.currentUser;
+  if (!uid || !activeUser || activeUser.uid !== uid) {
+    return { ok: false, error: 'Please sign in first.' };
+  }
+  const plan = PLAY_PASS_PLANS[planId];
+  const now = Date.now();
+  let abortReason = '';
+
+  try {
+    await activeUser.getIdToken();
+    const txRes = await runTransaction(ref(rtdb, `users/${uid}`), (cur) => {
+      if (!cur || typeof cur !== 'object' || !cur.profile) return cur;
+      const curPass = (cur.playPass ?? cur.profile.playPass) as PlayPassData | undefined;
+      if (isWelcomeTrialActive(curPass, now)) {
+        abortReason = 'trial_active';
+        return undefined;
+      }
+      const ledgerTxs = pruneLedgerTxMap(cur.ledgerTxs);
+      const safeTxKey = txId.replace(/[.#$[\]/]/g, '_');
+      if (ledgerTxs[safeTxKey]) {
+        return cur;
+      }
+      const curGems = Math.max(0, Math.floor(Number(cur.profile.gems ?? 0)));
+      if (curGems < plan.price) {
+        abortReason = 'insufficient_gems';
+        return undefined;
+      }
+      const nextPass = createPaidPlayPass(planId, curPass, now);
+      cur.profile.gems = curGems - plan.price;
+      cur.profile.playPass = nextPass;
+      cur.profile.unlockedHeroes = [...ALL_HERO_IDS];
+      cur.profile.unlockedPets = [...ALL_PET_IDS];
+      cur.profile.unlockedThemes = [...ALL_THEME_IDS];
+      cur.profile.updatedAt = now;
+      cur.playPass = {
+        ...nextPass,
+        grantedAt: serverTimestamp(),
+      };
+      ledgerTxs[safeTxKey] = now;
+      cur.ledgerTxs = ledgerTxs;
+      return cur;
+    });
+
+    if (!txRes.committed) {
+      if (abortReason === 'trial_active') {
+        return {
+          ok: false,
+          error: 'Wait for your 10-Min Free Pass to finish before activating a paid Play Pass.',
+        };
+      }
+      if (abortReason === 'insufficient_gems') {
+        return { ok: false, error: `Need ${plan.price.toLocaleString()} Gems for ${plan.title}.` };
+      }
+      return { ok: false, error: 'Unable to activate Play Pass right now. Please retry.' };
+    }
+
+    const updatedVal = txRes.snapshot.val();
+    const nextGems = Number(updatedVal?.profile?.gems ?? 0);
+    const savedPass = updatedVal?.profile?.playPass as PlayPassData;
+    await update(ref(rtdb, `leaderboard/${uid}`), {
+      gems: nextGems,
+      hasActivePass: true,
+      playPassType: planId,
+      updatedAt: Date.now(),
+    }).catch(() => {});
+
+    return { ok: true, playPass: savedPass, gems: nextGems };
+  } catch {
+    return { ok: false, error: 'Connection interrupted while activating Play Pass.' };
+  }
 }

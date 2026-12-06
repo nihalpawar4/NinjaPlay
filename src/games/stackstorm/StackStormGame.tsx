@@ -637,7 +637,7 @@ export const StackStormGame: React.FC<GameComponentProps> = ({
       setAimXNorm(choice.xNorm);
       setAimAngleDeg(choice.angleDeg);
 
-      window.setTimeout(() => {
+      botTimerRef.current = window.setTimeout(() => {
         if (outcomeLockedRef.current || pausedRef.current || !simRef.current) return;
         executePieceDrop(pieceId, choice.xNorm, choice.angleDeg, activePlayer.id, isRoomMatch);
       }, 360);

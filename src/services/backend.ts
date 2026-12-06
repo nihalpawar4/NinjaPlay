@@ -7,6 +7,8 @@ import {
   checkNicknameAvailable as checkNicknameAvailableRtdb,
   completeNicknameSetup as completeNicknameSetupRtdb,
   createAccountWithEmail as createAccountWithEmailRtdb,
+  expirePlayPassInRtdb,
+  purchasePlayPassInRtdb,
   readUserGateData,
   saveUserProfileToRtdb,
   sendPasswordReset as sendPasswordResetRtdb,
@@ -15,6 +17,7 @@ import {
   signInWithGoogleAccount as signInWithGoogleRtdb,
   signOutUserSession,
   subscribeHardAuthGate,
+  syncRtdbGemTransaction,
   type AuthGateSnapshot,
 } from './rtdbService';
 import {
@@ -26,9 +29,24 @@ import {
   query,
   ref,
   remove,
+  runTransaction,
   set,
   update,
 } from 'firebase/database';
+import {
+  ALL_HERO_IDS,
+  ALL_PET_IDS,
+  ALL_THEME_IDS,
+  PLAY_PASS_PLANS,
+  applyPlayPassExpiration,
+  createPaidPlayPass,
+  hasGoldPassCrest,
+  isPlayPassActive,
+  isWelcomeTrialActive,
+  normalizePermanentHeroes,
+  normalizePermanentPets,
+  normalizePermanentThemes,
+} from './playPassService';
 import { auth, rtdb } from '../firebase/firebaseConfig';
 import {
   AuthGateStatus,
@@ -53,8 +71,17 @@ import {
   StackStormMode,
   ThemeId,
 } from '../types/game';
-import { createDailyQuests, getTodayKey } from '../engine/rewardsEngine';
-import { getGemBalance, initLedgerFromProgress, setLedgerBalance } from './gemLedger';
+import {
+  createDailyQuests,
+  getTodayKey,
+} from '../engine/rewardsEngine';
+import {
+  debitGems,
+  getGemBalance,
+  initLedgerFromProgress,
+  setLedgerBalance,
+  subscribeGemTransactions,
+} from './gemLedger';
 import {
   generateBingoBoard,
   generateProceduralLevel,
@@ -122,6 +149,9 @@ export function createDefaultProgress(uid?: string): PlayerProgress {
     monsoonLaneBestKites: 0,
     marbleRushWins: 0,
     marbleRushBestTimeSec: 0,
+    permanentHeroes: ['kaze'],
+    permanentPets: ['rabbit'],
+    permanentThemes: ['sunlit-courtyard'],
   };
 }
 
@@ -133,21 +163,43 @@ function normalizeProgress(raw: Partial<PlayerProgress> | null | undefined, uid?
       ? Math.max(0, Math.floor(src.gems))
       : initLedgerFromProgress(defaults.gems);
 
+  const hasExplicitPerm = Array.isArray(src.permanentHeroes);
+  const hasPassObj = Boolean(src.playPass && src.playPass.type !== 'none');
+
+  const permanentHeroes = hasExplicitPerm
+    ? normalizePermanentHeroes(src.permanentHeroes)
+    : hasPassObj
+    ? normalizePermanentHeroes(['kaze'])
+    : normalizePermanentHeroes(src.unlockedHeroes);
+  const permanentPets = Array.isArray(src.permanentPets)
+    ? normalizePermanentPets(src.permanentPets)
+    : hasPassObj
+    ? normalizePermanentPets(['rabbit'])
+    : normalizePermanentPets(src.unlockedPets);
+  const permanentThemes = Array.isArray(src.permanentThemes)
+    ? normalizePermanentThemes(src.permanentThemes)
+    : hasPassObj
+    ? normalizePermanentThemes(['sunlit-courtyard'])
+    : normalizePermanentThemes(src.unlockedThemes);
+
   const unlockedHeroes: HeroId[] = Array.from(
     new Set<HeroId>([
       'kaze',
+      ...permanentHeroes,
       ...(Array.isArray(src.unlockedHeroes) ? src.unlockedHeroes : defaults.unlockedHeroes),
     ])
   );
   const unlockedPets: PetId[] = Array.from(
     new Set<PetId>([
       'rabbit',
+      ...permanentPets,
       ...(Array.isArray(src.unlockedPets) ? src.unlockedPets : defaults.unlockedPets),
     ])
   );
   const unlockedThemes: ThemeId[] = Array.from(
     new Set<ThemeId>([
       'sunlit-courtyard',
+      ...permanentThemes,
       ...(Array.isArray(src.unlockedThemes) ? src.unlockedThemes : defaults.unlockedThemes),
     ])
   );
@@ -159,7 +211,7 @@ function normalizeProgress(raw: Partial<PlayerProgress> | null | undefined, uid?
   const activeTheme =
     src.activeTheme && unlockedThemes.includes(src.activeTheme) ? src.activeTheme : 'sunlit-courtyard';
 
-  return {
+  const baseNormalized: PlayerProgress = {
     ...defaults,
     ...src,
     playerId: uid || src.playerId || defaults.playerId,
@@ -178,6 +230,9 @@ function normalizeProgress(raw: Partial<PlayerProgress> | null | undefined, uid?
       Array.isArray(src.unlockedAvatars) && src.unlockedAvatars.length > 0
         ? src.unlockedAvatars
         : defaults.unlockedAvatars,
+    permanentHeroes,
+    permanentPets,
+    permanentThemes,
     unlockedHeroes,
     equippedHero,
     unlockedPets,
@@ -187,9 +242,12 @@ function normalizeProgress(raw: Partial<PlayerProgress> | null | undefined, uid?
     email: src.email ?? auth.currentUser?.email ?? null,
     wishlist: src.wishlist ?? {},
   };
+
+  return applyPlayPassExpiration(baseNormalized).nextProgress;
 }
 
 function buildLeaderboardSummary(p: PlayerProgress) {
+  const passActive = hasGoldPassCrest(p.playPass);
   return {
     id: p.playerId,
     name: p.playerName,
@@ -198,6 +256,8 @@ function buildLeaderboardSummary(p: PlayerProgress) {
     wins: p.wins,
     totalWins: p.wins,
     gems: p.gems,
+    hasActivePass: passActive,
+    playPassType: passActive ? p.playPass?.type ?? 'none' : 'none',
     stackStormWins: p.stackStormWins ?? 0,
     stackStormBestHeightM: p.stackStormBestHeightM ?? 0,
     glowTrailsWins: p.glowTrailsWins ?? 0,
@@ -237,6 +297,7 @@ class NinjaBackendService {
   };
   private presenceListeners = new Set<(list: OnlinePlayer[]) => void>();
   private roomListeners = new Map<string, Set<(room: GameRoom | null) => void>>();
+  private playPassExpiredListeners = new Set<(info: { wasWelcomeTrial: boolean }) => void>();
   private currentPresenceStatus: OnlinePlayer['status'] = 'Home Hub';
 
   private rtdbLeaderboardMap = new Map<string, OnlinePlayer>();
@@ -244,6 +305,17 @@ class NinjaBackendService {
 
   private saveDebounceTimer: number | null = null;
   private lastPresenceWriteAt = 0;
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      subscribeGemTransactions((tx) => {
+        const uid = auth.currentUser?.uid;
+        if (!uid || auth.currentUser?.isAnonymous) return;
+        if (tx.reason.startsWith('play_pass:')) return;
+        void syncRtdbGemTransaction({ uid, delta: tx.delta, txId: tx.txId });
+      });
+    }
+  }
 
   private readCacheProgress(): PlayerProgress {
     const current = auth.currentUser;
@@ -332,14 +404,21 @@ class NinjaBackendService {
       return;
     }
 
-    let progress = normalizeProgress(
-      {
-        ...(snap.rawProfile as Partial<PlayerProgress> | null),
-        email: snap.user.email ?? null,
-        wishlist: snap.wishlist,
-      },
-      snap.user.uid
+    const rawWithAuth = {
+      ...(snap.rawProfile as Partial<PlayerProgress> | null),
+      email: snap.user.email ?? null,
+      wishlist: snap.wishlist,
+    };
+    const rawPass = rawWithAuth.playPass;
+    const rawTrialExpiredBeforeNormalize = Boolean(
+      rawPass &&
+        rawPass.type === 'welcome_trial' &&
+        !rawPass.trialExpiredHandled &&
+        Number.isFinite(rawPass.expiresAt) &&
+        Date.now() >= rawPass.expiresAt
     );
+
+    let progress = normalizeProgress(rawWithAuth, snap.user.uid);
     const today = getTodayKey();
     if (progress.questsDate !== today) {
       progress = {
@@ -352,6 +431,10 @@ class NinjaBackendService {
     setLedgerBalance(progress.gems);
     this.writeCacheProgress(progress);
     this.publishPresence(progress, 'Home Hub', true);
+    if (rawTrialExpiredBeforeNormalize) {
+      void expirePlayPassInRtdb(snap.user.uid);
+      this.playPassExpiredListeners.forEach((cb) => cb({ wasWelcomeTrial: true }));
+    }
     this.progressListeners.forEach((cb) => cb(progress));
     this.lastGateSnap = {
       status: 'ready',
@@ -505,6 +588,84 @@ class NinjaBackendService {
     return this.readCacheProgress();
   }
 
+  public subscribePlayPassExpired(
+    cb: (info: { wasWelcomeTrial: boolean }) => void
+  ): () => void {
+    this.playPassExpiredListeners.add(cb);
+    return () => {
+      this.playPassExpiredListeners.delete(cb);
+    };
+  }
+
+  public async handleExpiredPlayPass(
+    uid: string,
+    wasWelcomeTrial: boolean
+  ): Promise<void> {
+    if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return;
+    const res = await expirePlayPassInRtdb(uid);
+    if (res.expired && wasWelcomeTrial && typeof res.gems === 'number') {
+      setLedgerBalance(res.gems);
+    }
+  }
+
+  public async purchasePlayPass(planId: 'day' | 'week'): Promise<{
+    ok: boolean;
+    error?: string;
+    progress?: PlayerProgress;
+  }> {
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    const latest = this.readCacheProgress();
+    if (isWelcomeTrialActive(latest.playPass)) {
+      return {
+        ok: false,
+        error: 'Wait for your 10-Min Free Pass to finish before activating a paid Play Pass.',
+      };
+    }
+    const plan = PLAY_PASS_PLANS[planId];
+    const txId = `playpass_${planId}_${user.uid}_${Date.now()}`;
+    const deb = debitGems(plan.price, `play_pass:${planId}`, txId);
+    if (!deb.ok) {
+      return {
+        ok: false,
+        error: `Need ${plan.price.toLocaleString()} Gems for ${plan.title}.`,
+      };
+    }
+
+    const res = await purchasePlayPassInRtdb({
+      uid: user.uid,
+      planId,
+      txId,
+    });
+    if (!res.ok || !res.playPass) {
+      setLedgerBalance(latest.gems);
+      return {
+        ok: false,
+        error: res.error ?? 'Unable to activate Play Pass right now.',
+      };
+    }
+
+    const updatedBalance = typeof res.gems === 'number' ? res.gems : deb.balance;
+    setLedgerBalance(updatedBalance);
+    const nextProgress: PlayerProgress = {
+      ...latest,
+      gems: updatedBalance,
+      playPass: res.playPass ?? createPaidPlayPass(planId, latest.playPass),
+      permanentHeroes: normalizePermanentHeroes(latest.permanentHeroes),
+      permanentPets: normalizePermanentPets(latest.permanentPets),
+      permanentThemes: normalizePermanentThemes(latest.permanentThemes),
+      unlockedHeroes: [...ALL_HERO_IDS],
+      unlockedPets: [...ALL_PET_IDS],
+      unlockedThemes: [...ALL_THEME_IDS],
+    };
+    this.writeCacheProgress(nextProgress);
+    this.publishPresence(nextProgress, this.currentPresenceStatus, true);
+    this.progressListeners.forEach((cb) => cb(nextProgress));
+    return { ok: true, progress: nextProgress };
+  }
+
   public async saveProgress(progress: PlayerProgress): Promise<void> {
     const u = auth.currentUser;
     if (!u || u.isAnonymous) return;
@@ -556,6 +717,7 @@ class NinjaBackendService {
 
     const now = Date.now();
     const uid = auth.currentUser?.uid || progress.playerId;
+    const passActive = isPlayPassActive(progress.playPass);
     const entry: OnlinePlayer = {
       id: uid,
       name: progress.playerName,
@@ -563,6 +725,8 @@ class NinjaBackendService {
       level: progress.level,
       wins: progress.wins,
       gems: progress.gems,
+      hasActivePass: hasGoldPassCrest(progress.playPass),
+      playPassType: passActive ? progress.playPass?.type ?? 'none' : 'none',
       status,
       favoriteGame:
         status === 'Stack Storm'
@@ -631,6 +795,8 @@ class NinjaBackendService {
       level: self.level,
       wins: self.wins,
       gems: getGemBalance(),
+      hasActivePass: hasGoldPassCrest(self.playPass),
+      playPassType: isPlayPassActive(self.playPass) ? self.playPass?.type ?? 'none' : 'none',
       status: this.currentPresenceStatus,
       favoriteGame:
         this.currentPresenceStatus === 'Stack Storm'
@@ -713,6 +879,8 @@ class NinjaBackendService {
               level: d.level ?? 1,
               wins: d.wins ?? (d as { totalWins?: number }).totalWins ?? 0,
               gems: d.gems ?? 0,
+              hasActivePass: Boolean(d.hasActivePass),
+              playPassType: d.playPassType ?? 'none',
               status: 'Home Hub',
               favoriteGame: d.favoriteGame ?? 'bingo25',
               stackStormWins: d.stackStormWins ?? 0,
@@ -733,9 +901,22 @@ class NinjaBackendService {
       () => {}
     );
 
+    const connRef = ref(rtdb, '.info/connected');
+    const unsubConn = onValue(
+      connRef,
+      (snap) => {
+        if (snap.val() === true && auth.currentUser && !auth.currentUser.isAnonymous) {
+          const curP = this.readCacheProgress();
+          this.publishPresence(curP, this.currentPresenceStatus, true);
+        }
+      },
+      () => {}
+    );
+
     return () => {
       window.clearInterval(heartbeat);
       this.presenceListeners.delete(cb);
+      unsubConn();
       unsubPresence();
       unsubLb();
     };
@@ -864,6 +1045,46 @@ class NinjaBackendService {
     this.writeCacheRoom(updatedRoom);
     await set(ref(rtdb, `rooms/${code}`), updatedRoom).catch(() => {});
     return updatedRoom;
+  }
+
+  public async leaveRoom(code: string, playerId: string): Promise<void> {
+    if (!code || !playerId) return;
+    const upper = code.trim().toUpperCase();
+    try {
+      await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
+        if (!cur || typeof cur !== 'object') return null;
+        const room = cur as GameRoom;
+        const remaining = Array.isArray(room.players)
+          ? room.players.filter((p) => p.id !== playerId)
+          : [];
+        if (remaining.length === 0) {
+          return null;
+        }
+        const hostStillHere = remaining.some((p) => p.id === room.hostId);
+        const nextPlayers = remaining.map((p, idx) => ({
+          ...p,
+          isHost: hostStillHere ? p.id === room.hostId : idx === 0,
+        }));
+        const nextHostId = hostStillHere ? room.hostId : nextPlayers[0].id;
+        return {
+          ...room,
+          hostId: nextHostId,
+          players: nextPlayers,
+          updatedAt: Date.now(),
+        };
+      });
+    } catch {
+      // ignore network error on leave cleanup
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined') {
+        const rooms = this.readCacheRooms();
+        delete rooms[upper];
+        sessionStorage.setItem(CACHE_ROOMS_KEY, JSON.stringify(rooms));
+      }
+    } catch {
+      // ignore
+    }
   }
 
   public async setRoomFormat(code: string, roomFormat: RoomFormat): Promise<GameRoom | null> {
@@ -1131,13 +1352,17 @@ class NinjaBackendService {
       level: room.level,
       twist: cfg.twist,
       turnSeconds: cfg.turnSeconds,
+      targetLinesNeeded: cfg.targetLinesNeeded,
+      frozenUnlocked: false,
       calledNumbers: [],
       turnIndex: 0,
       turnStartedAt: Date.now(),
       doubleCallRemaining: cfg.twist === 'Double Call' ? 2 : 1,
       bonusGemNumbers: cfg.bonusGemNumbers,
       lockedCenterNumber:
-        cfg.twist === 'Locked Center' && participants[0] ? participants[0].board[12] : null,
+        (cfg.twist === 'Locked Center' || cfg.twist === 'Frozen Center') && participants[0]
+          ? participants[0].board[12]
+          : null,
       participants,
       winnerId: null,
     };

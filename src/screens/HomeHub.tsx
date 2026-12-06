@@ -24,6 +24,12 @@ import {
   getSpinCooldownRemainingMs,
   getTotalStars,
 } from '../engine/rewardsEngine';
+import {
+  getPlayPassShortBadgeLabel,
+  hasGoldPassCrest,
+  isPlayPassActive,
+} from '../services/playPassService';
+import { PlayPassCrestBadge } from '../components/PlayPassModal';
 import { sfx } from '../utils/sfx';
 
 export type ShopModalTab = 'gems' | 'heroes' | 'pets' | 'boxes' | 'themes' | 'settings';
@@ -41,6 +47,7 @@ export const HomeHub: React.FC<{
   onOpenDailySpin?: () => void;
   onOpenDrawer?: () => void;
   onOpenQuests?: () => void;
+  onOpenPlayPass?: () => void;
 }> = ({
   progress,
   onlineCount,
@@ -54,9 +61,21 @@ export const HomeHub: React.FC<{
   onOpenDailySpin,
   onOpenDrawer,
   onOpenQuests,
+  onOpenPlayPass,
 }) => {
     const [showQuestsModal, setShowQuestsModal] = useState(false);
+    const [passNowMs, setPassNowMs] = useState(() => Date.now());
     const { triggerGemFlight } = useFlyingGems();
+
+    React.useEffect(() => {
+      if (!isPlayPassActive(progress.playPass)) return;
+      setPassNowMs(Date.now());
+      const id = window.setInterval(() => setPassNowMs(Date.now()), 1000);
+      return () => window.clearInterval(id);
+    }, [progress.playPass]);
+
+    const passBadgeLabel = getPlayPassShortBadgeLabel(progress.playPass, passNowMs);
+    const hasPassCrest = hasGoldPassCrest(progress.playPass, passNowMs);
 
     const totalStars = getTotalStars(progress);
     const rank = getNinjaRank(totalStars);
@@ -82,9 +101,12 @@ export const HomeHub: React.FC<{
                 <AvatarSvg avatarId={progress.avatarId} />
               </div>
               <div className="min-w-0">
-                <p className="font-sans font-extrabold text-sm text-white leading-tight truncate">
-                  {progress.playerName}
-                </p>
+                <div className="flex items-center gap-1 min-w-0">
+                  <p className="font-sans font-extrabold text-sm text-white leading-tight truncate">
+                    {progress.playerName}
+                  </p>
+                  {hasPassCrest && <PlayPassCrestBadge compact />}
+                </div>
                 <p className="text-[11px] font-bold text-amber-300 leading-tight truncate">
                   {rank.title}
                 </p>
@@ -102,6 +124,19 @@ export const HomeHub: React.FC<{
                 {progress.wins} Wins
               </span>
             </div>
+
+            {onOpenPlayPass && (
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  onOpenPlayPass();
+                }}
+                className="w-max max-w-full px-2.5 py-0.5 rounded-full bg-gradient-to-r from-[#3B2A10] via-[#1C160C] to-[#2C1F0C] border border-[#DAB36C]/60 hover:border-[#FDE68A] text-[9.5px] font-black tracking-wider text-[#FDE68A] uppercase tabular-nums shadow transition"
+              >
+                {passBadgeLabel ?? 'NINJAPLAY PASS'}
+              </button>
+            )}
           </div>
 
           {/* Right Wallet + Hamburger Menu + Online + Daily Spin */}

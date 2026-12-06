@@ -27,7 +27,8 @@ const QUICK_DOCK_ORDER: GameId[] = [
 
 export const LandingPage: React.FC<{
   onPlayWeb: (preselectGameId?: GameId) => void;
-}> = ({ onPlayWeb }) => {
+  isSignedIn?: boolean;
+}> = ({ onPlayWeb, isSignedIn = false }) => {
   const { os, canPrompt, installLabel, promptInstall } = usePwaInstall();
   const [installModalTab, setInstallModalTab] = useState<InstallPlatformTab | 'auto' | null>(null);
   const [apkAvailable, setApkAvailable] = useState<boolean>(false);
@@ -149,7 +150,7 @@ export const LandingPage: React.FC<{
               }}
               className="btn-gold-glow px-4 sm:px-5 py-2 rounded-xl text-sm tracking-wider"
             >
-              PLAY WEB
+              {isSignedIn ? 'CONTINUE PLAYING' : 'PLAY WEB'}
             </button>
           </div>
         </div>
@@ -191,7 +192,7 @@ export const LandingPage: React.FC<{
                     }}
                     className="btn-gold-glow px-7 py-3.5 rounded-2xl text-base sm:text-lg tracking-wider"
                   >
-                    PLAY IN BROWSER
+                    {isSignedIn ? 'CONTINUE PLAYING' : 'PLAY IN BROWSER'}
                   </button>
                 </div>
 
@@ -739,6 +740,9 @@ export const LandingPage: React.FC<{
               <p className="text-[11px] text-slate-400 mt-0.5">
                 &copy; {new Date().getFullYear()} NinjaPlay Studio &bull; Cross-Platform Arcade
               </p>
+              <p className="text-[10.5px] font-semibold text-[#DAB36C]/90 tracking-wide mt-0.5">
+                NinjaPlay &bull; Built by Nihal Pawar
+              </p>
             </div>
           </div>
 
@@ -751,7 +755,7 @@ export const LandingPage: React.FC<{
               }}
               className="text-amber-300 hover:text-amber-200 transition"
             >
-              Play Web
+              {isSignedIn ? 'Continue Playing' : 'Play Web'}
             </button>
             <button
               type="button"

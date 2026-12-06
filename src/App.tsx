@@ -22,7 +22,20 @@ import { GameProvider, ProgressUpdater } from './context/GameContext';
 import { AmbientAtmosphere, ParticleBurstProvider } from './components/ParticleBurst';
 import { FlyingGemsProvider, useFlyingGems } from './components/FlyingGemsOverlay';
 import { backend, createDefaultProgress } from './services/backend';
-import { creditGems, debitGems, getGemBalance } from './services/gemLedger';
+import {
+  creditGems,
+  debitGems,
+  getGemBalance,
+  setLedgerBalance,
+} from './services/gemLedger';
+import {
+  applyPlayPassExpiration,
+  isPlayPassActive,
+  isWelcomeTrialActive,
+  normalizePermanentHeroes,
+  normalizePermanentPets,
+  normalizePermanentThemes,
+} from './services/playPassService';
 import {
   LUCKY_SPIN_TARGET,
   STREAK_REWARDS,
@@ -68,7 +81,16 @@ import { LiveRanks } from './screens/LiveRanks';
 import { RoomLobby } from './screens/RoomLobby';
 import { BottomNav } from './components/BottomNav';
 import { ShopSettingsModal } from './components/ShopSettingsModal';
+import { PlayPassModal, WelcomePassExpiredModal } from './components/PlayPassModal';
 import { AvatarSvg } from './assets/svg/AnimalAvatars';
+import { NinjaPlayLogo } from './assets/svg/NinjaPlayLogo';
+import {
+  ParsedAppRoute,
+  parseAppLocation,
+  screenToRoute,
+  syncBrowserUrl,
+  tabToRoute,
+} from './utils/appRouter';
 import { sfx } from './utils/sfx';
 
 export function App() {
@@ -79,19 +101,43 @@ export function App() {
   );
 }
 
-function getInitialBootScreen(): ScreenId {
-  if (typeof window === 'undefined') return 'splash';
-  const params = new URLSearchParams(window.location.search);
-  const directPlay = params.get('play') === '1' || params.get('source') === 'pwa';
-  if (directPlay || isRunningStandaloneOrNative()) {
-    return 'splash';
+function resolveInitialBootState(): {
+  initialRoute: ParsedAppRoute;
+  initialScreen: ScreenId;
+  shouldRestoreSession: boolean;
+} {
+  if (typeof window === 'undefined') {
+    return { initialRoute: { kind: 'home' }, initialScreen: 'splash', shouldRestoreSession: true };
   }
-  return 'landing';
+  const initialRoute = parseAppLocation(
+    window.location.pathname,
+    window.location.search,
+    isRunningStandaloneOrNative()
+  );
+  if (initialRoute.kind === 'landing') {
+    return { initialRoute, initialScreen: 'landing', shouldRestoreSession: false };
+  }
+  return { initialRoute, initialScreen: 'splash', shouldRestoreSession: true };
 }
 
 function NinjaPlayAppShell() {
   const { reservePendingGems, clearPendingDelta } = useFlyingGems();
-  const [screen, setScreen] = useState<ScreenId>(() => getInitialBootScreen());
+  const initialBootRef = useRef<ReturnType<typeof resolveInitialBootState> | null>(null);
+  if (!initialBootRef.current) {
+    initialBootRef.current = resolveInitialBootState();
+  }
+  const [screen, setScreen] = useState<ScreenId>(() => initialBootRef.current!.initialScreen);
+  const [bootRestoring, setBootRestoring] = useState<boolean>(
+    () => initialBootRef.current!.shouldRestoreSession
+  );
+  const bootRestoringRef = useRef<boolean>(bootRestoring);
+  bootRestoringRef.current = bootRestoring;
+  const intendedRouteRef = useRef<ParsedAppRoute>(
+    initialBootRef.current.initialRoute.kind === 'landing' ||
+      initialBootRef.current.initialRoute.kind === 'auth'
+      ? { kind: 'home' }
+      : initialBootRef.current.initialRoute
+  );
   const [authGate, setAuthGate] = useState<{
     status: AuthGateStatus;
     uid: string | null;
@@ -99,6 +145,8 @@ function NinjaPlayAppShell() {
     displayName: string | null;
     progress: PlayerProgress | null;
   }>({ status: 'checking', uid: null, email: null, displayName: null, progress: null });
+  const authGateRef = useRef(authGate);
+  authGateRef.current = authGate;
   const pendingBootRef = useRef(false);
   const screenRef = useRef<ScreenId>(screen);
   screenRef.current = screen;
@@ -106,11 +154,21 @@ function NinjaPlayAppShell() {
   const progressRef = useRef<PlayerProgress>(progress);
   progressRef.current = progress;
   const [onlinePlayers, setOnlinePlayers] = useState<OnlinePlayer[]>([]);
-  const [selectedGame, setSelectedGame] = useState<GameId>('bingo25');
+  const [selectedGame, setSelectedGame] = useState<GameId>(() =>
+    initialBootRef.current!.initialRoute.kind === 'map'
+      ? initialBootRef.current!.initialRoute.gameId
+      : 'bingo25'
+  );
+  const selectedGameRef = useRef<GameId>(selectedGame);
+  selectedGameRef.current = selectedGame;
   const [activeLevel, setActiveLevel] = useState<number>(1);
   const [activeRoom, setActiveRoom] = useState<GameRoom | null>(null);
+  const activeRoomRef = useRef<GameRoom | null>(activeRoom);
+  activeRoomRef.current = activeRoom;
   const [activeTrial, setActiveTrial] = useState<ActiveTrialContext | null>(null);
   const [activeRival, setActiveRival] = useState<RivalModeConfig | null>(null);
+  const activeRivalRef = useRef<RivalModeConfig | null>(activeRival);
+  activeRivalRef.current = activeRival;
   const [launcherRequest, setLauncherRequest] = useState<{
     gameId: GameId;
     mode: LaunchModalTab;
@@ -125,6 +183,8 @@ function NinjaPlayAppShell() {
   const [showDailySpin, setShowDailySpin] = useState(false);
   const [showDrawer, setShowDrawer] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
+  const [showPlayPass, setShowPlayPass] = useState(false);
+  const [showWelcomePassExpiredModal, setShowWelcomePassExpiredModal] = useState(false);
   const [showStreakSheet, setShowStreakSheet] = useState(false);
   const [showQuestsSheet, setShowQuestsSheet] = useState(false);
   const [showDailyBoxPreview, setShowDailyBoxPreview] = useState(false);
@@ -170,12 +230,39 @@ function NinjaPlayAppShell() {
       sfx.reward();
       setIncomingInvite(inv);
     });
+    const unsubPassExpired = backend.subscribePlayPassExpired(({ wasWelcomeTrial }) => {
+      if (wasWelcomeTrial) {
+        setShowPlayPass(false);
+        setShowWelcomePassExpiredModal(true);
+      }
+    });
     return () => {
       unsubProgress();
       unsubPresence();
       unsubInvites();
+      unsubPassExpired();
     };
   }, []);
+
+  useEffect(() => {
+    if (!isPlayPassActive(progress.playPass)) return;
+    const timer = window.setInterval(() => {
+      const cur = progressRef.current;
+      const { expiredNow, wasWelcomeTrial, nextProgress } = applyPlayPassExpiration(cur, Date.now());
+      if (expiredNow) {
+        setLedgerBalance(nextProgress.gems);
+        persistProgress(nextProgress);
+        void backend.handleExpiredPlayPass(nextProgress.playerId, wasWelcomeTrial);
+        if (wasWelcomeTrial) {
+          setShowPlayPass(false);
+          setShowWelcomePassExpiredModal(true);
+        } else {
+          showToast('Your Play Pass has expired. Renew anytime in Rewards!');
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [persistProgress, progress.playPass, showToast]);
 
   useEffect(() => {
     if (
@@ -212,30 +299,168 @@ function NinjaPlayAppShell() {
     backend.publishPresence(progress, statusMap[screen]);
   }, [screen, progress, selectedGame]);
 
+  const reconnectRoomRoute = useCallback(
+    async (roomCode: string, activeProg: PlayerProgress) => {
+      const joined = await backend.joinRoom(roomCode, activeProg);
+      setBootRestoring(false);
+      bootRestoringRef.current = false;
+      if (joined && joined.status !== 'finished') {
+        activeRoomRef.current = joined;
+        setActiveRoom(joined);
+        selectedGameRef.current = joined.gameId;
+        setSelectedGame(joined.gameId);
+        if (joined.status === 'playing') {
+          setActiveLevel(joined.level);
+          setScreen('playing');
+          return;
+        }
+        setScreen('lobby');
+        syncBrowserUrl({ kind: 'room', roomCode: joined.code }, 'replace');
+      } else {
+        activeRoomRef.current = null;
+        setActiveRoom(null);
+        setScreen('games');
+        syncBrowserUrl({ kind: 'games' }, 'replace');
+        showToast(`Room ${roomCode} is closed or expired`);
+      }
+    },
+    [showToast]
+  );
+
+  const applyParsedRoute = useCallback(
+    (
+      route: ParsedAppRoute,
+      urlMode: 'push' | 'replace' | 'none' = 'push',
+      progOverride?: PlayerProgress
+    ) => {
+      const activeProg = progOverride ?? progressRef.current;
+      setShowDrawer(false);
+      setShopModalTab(null);
+      setShowStreakSheet(false);
+      setShowQuestsSheet(false);
+      setShowDailyBoxPreview(false);
+
+      if (route.kind === 'landing') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        setShowDailySpin(false);
+        activeRoomRef.current = null;
+        setActiveRoom(null);
+        setActiveTrial(null);
+        setActiveRival(null);
+        if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+        setScreen('landing');
+        return;
+      }
+
+      if (route.kind === 'auth') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        setShowDailySpin(false);
+        if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+        setScreen(authGateRef.current.status === 'needs_profile' ? 'nickname' : 'auth');
+        return;
+      }
+
+      if (route.kind === 'spin') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        if (
+          screenRef.current === 'landing' ||
+          screenRef.current === 'splash' ||
+          screenRef.current === 'auth' ||
+          screenRef.current === 'nickname' ||
+          screenRef.current === 'playing'
+        ) {
+          setScreen('rewards');
+        }
+        if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+        setShowDailySpin(true);
+        return;
+      }
+
+      setShowDailySpin(false);
+      setActiveTrial(null);
+      setActiveRival(null);
+
+      if (route.kind === 'room') {
+        setScreen('lobby');
+        if (route.roomCode && activeRoomRef.current?.code !== route.roomCode) {
+          if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+          void reconnectRoomRoute(route.roomCode, activeProg);
+          return;
+        }
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+        return;
+      }
+
+      activeRoomRef.current = null;
+      setActiveRoom(null);
+      setBootRestoring(false);
+      bootRestoringRef.current = false;
+      if (urlMode !== 'none') syncBrowserUrl(route, urlMode);
+
+      if (route.kind === 'map') {
+        selectedGameRef.current = route.gameId;
+        setSelectedGame(route.gameId);
+        setActiveLevel(activeProg.gameLevels[route.gameId] ?? 1);
+        setScreen('map');
+      } else {
+        setScreen(route.kind);
+      }
+    },
+    [reconnectRoomRoute]
+  );
+
+  const navigateTo = useCallback(
+    (route: ParsedAppRoute, mode: 'push' | 'replace' = 'push') => {
+      applyParsedRoute(route, mode);
+    },
+    [applyParsedRoute]
+  );
+
   const routeFromGate = useCallback(
     (status: AuthGateStatus, gateProgress: PlayerProgress | null) => {
       if (status === 'signed_out') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        setShowDailySpin(false);
         setScreen('auth');
+        syncBrowserUrl({ kind: 'auth' }, 'replace');
         return;
       }
       if (status === 'needs_profile') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        setShowDailySpin(false);
         setScreen('nickname');
+        syncBrowserUrl({ kind: 'auth' }, 'replace');
         return;
       }
       if (status === 'ready') {
+        const nextProgress = gateProgress ?? progressRef.current;
         if (gateProgress) {
           progressRef.current = gateProgress;
           setProgress(gateProgress);
           sfx.setMuted(gateProgress.soundMuted);
         }
-        setScreen('home');
+        const target = intendedRouteRef.current;
+        intendedRouteRef.current = { kind: 'home' };
+        applyParsedRoute(
+          target.kind === 'landing' || target.kind === 'auth' ? { kind: 'home' } : target,
+          'replace',
+          nextProgress
+        );
       }
     },
-    []
+    [applyParsedRoute]
   );
 
   useEffect(() => {
     const unsubGate = backend.subscribeAuthGate((snap) => {
+      authGateRef.current = snap;
       setAuthGate(snap);
       if (snap.status === 'ready' && snap.progress) {
         progressRef.current = snap.progress;
@@ -246,19 +471,23 @@ function NinjaPlayAppShell() {
         return;
       }
       if (curScreen === 'splash') {
-        if (pendingBootRef.current && snap.status !== 'checking') {
+        if ((bootRestoringRef.current || pendingBootRef.current) && snap.status !== 'checking') {
           pendingBootRef.current = false;
           routeFromGate(snap.status, snap.progress);
         }
         return;
       }
       if (snap.status === 'signed_out') {
+        intendedRouteRef.current = { kind: 'home' };
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
         setShowDrawer(false);
         setShopModalTab(null);
         setShowDailySpin(false);
         setShowStreakSheet(false);
         setShowQuestsSheet(false);
         setShowDailyBoxPreview(false);
+        activeRoomRef.current = null;
         setActiveRoom(null);
         setActiveTrial(null);
         setActiveRival(null);
@@ -267,10 +496,15 @@ function NinjaPlayAppShell() {
         progressRef.current = fresh;
         setProgress(fresh);
         setScreen('auth');
+        syncBrowserUrl({ kind: 'auth' }, 'replace');
       } else if (snap.status === 'needs_profile') {
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
         setShowDrawer(false);
         setShopModalTab(null);
+        setShowDailySpin(false);
         setScreen('nickname');
+        syncBrowserUrl({ kind: 'auth' }, 'replace');
       } else if (
         snap.status === 'ready' &&
         (curScreen === 'auth' || curScreen === 'nickname')
@@ -281,6 +515,46 @@ function NinjaPlayAppShell() {
     return () => unsubGate();
   }, [routeFromGate]);
 
+  useEffect(() => {
+    const handlePopState = () => {
+      const parsed = parseAppLocation(
+        window.location.pathname,
+        window.location.search,
+        isRunningStandaloneOrNative()
+      );
+      setLauncherRequest(null);
+      if (parsed.kind === 'landing') {
+        applyParsedRoute({ kind: 'landing' }, 'none');
+        return;
+      }
+      const gateStatus = authGateRef.current.status;
+      if (gateStatus === 'checking') {
+        intendedRouteRef.current = parsed.kind === 'auth' ? { kind: 'home' } : parsed;
+        setBootRestoring(true);
+        bootRestoringRef.current = true;
+        setScreen('splash');
+        return;
+      }
+      if (gateStatus !== 'ready') {
+        intendedRouteRef.current = parsed.kind === 'auth' ? { kind: 'home' } : parsed;
+        setBootRestoring(false);
+        bootRestoringRef.current = false;
+        setShowDailySpin(false);
+        setScreen(gateStatus === 'needs_profile' ? 'nickname' : 'auth');
+        syncBrowserUrl({ kind: 'auth' }, 'replace');
+        return;
+      }
+      if (parsed.kind === 'auth') {
+        applyParsedRoute({ kind: 'home' }, 'replace');
+        return;
+      }
+      applyParsedRoute(parsed, 'none');
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [applyParsedRoute]);
+
   const handleBootReady = (loaded: PlayerProgress) => {
     if (authGate.status === 'checking') {
       pendingBootRef.current = true;
@@ -290,13 +564,17 @@ function NinjaPlayAppShell() {
   };
 
   const handleSignOut = async () => {
+    intendedRouteRef.current = { kind: 'home' };
     await backend.signOutUser();
+    setBootRestoring(false);
+    bootRestoringRef.current = false;
     setShowDrawer(false);
     setShopModalTab(null);
     setShowDailySpin(false);
     setShowStreakSheet(false);
     setShowQuestsSheet(false);
     setShowDailyBoxPreview(false);
+    activeRoomRef.current = null;
     setActiveRoom(null);
     setActiveTrial(null);
     setActiveRival(null);
@@ -305,6 +583,7 @@ function NinjaPlayAppShell() {
     progressRef.current = fresh;
     setProgress(fresh);
     setScreen('auth');
+    syncBrowserUrl({ kind: 'auth' }, 'replace');
     showToast('Signed out cleanly');
   };
 
@@ -319,15 +598,10 @@ function NinjaPlayAppShell() {
 
   const handleTabSelect = (tab: MainTabId) => {
     clearPendingDelta();
-    if (tab === 'home') setScreen('home');
-    else if (tab === 'trials') setScreen('trials');
-    else if (tab === 'games') setScreen('games');
-    else if (tab === 'rewards') {
-      setScreen('rewards');
-    } else if (tab === 'ranks') {
+    if (tab === 'ranks') {
       setRanksInitialMode('leaderboard');
-      setScreen('ranks');
     }
+    navigateTo(tabToRoute(tab), 'push');
   };
 
   const handleClaimQuest = (questId: string) => {
@@ -348,15 +622,26 @@ function NinjaPlayAppShell() {
   };
 
   const applySurpriseUnlocks = (base: PlayerProgress, result: BoxRewardResult): PlayerProgress => {
+    const inTrial = isWelcomeTrialActive(base.playPass);
     const unlockedHeroes =
       result.unlockedHero && !base.unlockedHeroes.includes(result.unlockedHero)
         ? [...base.unlockedHeroes, result.unlockedHero]
         : base.unlockedHeroes;
 
+    const permanentHeroes =
+      !inTrial && result.unlockedHero
+        ? normalizePermanentHeroes([...(base.permanentHeroes ?? []), result.unlockedHero])
+        : normalizePermanentHeroes(base.permanentHeroes);
+
     const unlockedPets =
       result.unlockedPet && !base.unlockedPets.includes(result.unlockedPet)
         ? [...base.unlockedPets, result.unlockedPet]
         : base.unlockedPets;
+
+    const permanentPets =
+      !inTrial && result.unlockedPet
+        ? normalizePermanentPets([...(base.permanentPets ?? []), result.unlockedPet])
+        : normalizePermanentPets(base.permanentPets);
 
     const unlockedAvatars =
       result.unlockedAvatar && !base.unlockedAvatars.includes(result.unlockedAvatar)
@@ -368,10 +653,18 @@ function NinjaPlayAppShell() {
         ? [...base.unlockedThemes, result.unlockedTheme]
         : base.unlockedThemes;
 
+    const permanentThemes =
+      !inTrial && result.unlockedTheme
+        ? normalizePermanentThemes([...(base.permanentThemes ?? []), result.unlockedTheme])
+        : normalizePermanentThemes(base.permanentThemes);
+
     const nextShards = applyShardRewardToRecord(base.shards, result.shardReward);
 
     return {
       ...base,
+      permanentHeroes,
+      permanentPets,
+      permanentThemes,
       unlockedHeroes,
       equippedHero: result.unlockedHero ?? base.equippedHero,
       unlockedPets,
@@ -533,8 +826,9 @@ function NinjaPlayAppShell() {
     setActiveTrial(null);
     const lv = levelOverride ?? progress.gameLevels[gameId] ?? 1;
     const created = await backend.createRoom(progress, gameId, lv, undefined, format);
+    activeRoomRef.current = created;
     setActiveRoom(created);
-    setScreen('lobby');
+    navigateTo({ kind: 'room', roomCode: created.code }, 'push');
   };
 
   const handleJoinRoomCodeFlow = async (code: string): Promise<boolean> => {
@@ -542,13 +836,16 @@ function NinjaPlayAppShell() {
     if (!joined) return false;
     setActiveRival(null);
     setActiveTrial(null);
+    activeRoomRef.current = joined;
     setActiveRoom(joined);
+    selectedGameRef.current = joined.gameId;
     setSelectedGame(joined.gameId);
     if (joined.status === 'playing') {
+      syncBrowserUrl({ kind: 'room', roomCode: joined.code }, 'push');
       setActiveLevel(joined.level);
       setScreen('playing');
     } else {
-      setScreen('lobby');
+      navigateTo({ kind: 'room', roomCode: joined.code }, 'push');
     }
     return true;
   };
@@ -557,6 +854,7 @@ function NinjaPlayAppShell() {
     let room = activeRoom;
     if (!room) {
       room = await backend.createRoom(progress, 'bingo25', progress.gameLevels.bingo25 ?? 1);
+      activeRoomRef.current = room;
       setActiveRoom(room);
     }
     await backend.sendInvite(progress, room.code, room.gameId, player.id);
@@ -570,9 +868,11 @@ function NinjaPlayAppShell() {
     setIncomingInvite(null);
     backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
     if (joined) {
+      activeRoomRef.current = joined;
       setActiveRoom(joined);
+      selectedGameRef.current = joined.gameId;
       setSelectedGame(joined.gameId);
-      setScreen('lobby');
+      navigateTo({ kind: 'room', roomCode: joined.code }, 'push');
     }
   };
 
@@ -895,11 +1195,19 @@ function NinjaPlayAppShell() {
       persistProgress((prev) => ({
         ...prev,
         shards: nextShards,
+        permanentHeroes:
+          item.targetType === 'hero'
+            ? normalizePermanentHeroes([...(prev.permanentHeroes ?? []), item.targetId as HeroId])
+            : normalizePermanentHeroes(prev.permanentHeroes),
         unlockedHeroes:
           item.targetType === 'hero' && !prev.unlockedHeroes.includes(item.targetId as HeroId)
             ? [...prev.unlockedHeroes, item.targetId as HeroId]
             : prev.unlockedHeroes,
         equippedHero: item.targetType === 'hero' ? (item.targetId as HeroId) : prev.equippedHero,
+        permanentPets:
+          item.targetType === 'pet'
+            ? normalizePermanentPets([...(prev.permanentPets ?? []), item.targetId as PetId])
+            : normalizePermanentPets(prev.permanentPets),
         unlockedPets:
           item.targetType === 'pet' && !prev.unlockedPets.includes(item.targetId as PetId)
             ? [...prev.unlockedPets, item.targetId as PetId]
@@ -941,7 +1249,9 @@ function NinjaPlayAppShell() {
     !showQuestsSheet &&
     !showDailyBoxPreview &&
     !dailyBoxUnboxing &&
-    !pendingGauntletVault;
+    !pendingGauntletVault &&
+    !showPlayPass &&
+    !showWelcomePassExpiredModal;
 
   const ActiveGameComponent = LAZY_GAME_MODULES[selectedGame];
 
@@ -958,11 +1268,30 @@ function NinjaPlayAppShell() {
         <ParticleBurstProvider>
           {screen === 'landing' ? (
             <LandingPage
+              isSignedIn={authGate.status === 'ready'}
               onPlayWeb={(preselectGameId) => {
-                if (preselectGameId) {
-                  setSelectedGame(preselectGameId);
+                const target: ParsedAppRoute = preselectGameId
+                  ? { kind: 'map', gameId: preselectGameId }
+                  : { kind: 'home' };
+                intendedRouteRef.current = target;
+                syncBrowserUrl(target, 'push');
+                const curStatus = authGateRef.current.status;
+                if (curStatus === 'ready') {
+                  applyParsedRoute(
+                    target,
+                    'replace',
+                    authGateRef.current.progress ?? progressRef.current
+                  );
+                } else if (curStatus === 'checking') {
+                  setBootRestoring(true);
+                  bootRestoringRef.current = true;
+                  setScreen('splash');
+                } else {
+                  setBootRestoring(false);
+                  bootRestoringRef.current = false;
+                  syncBrowserUrl({ kind: 'auth' }, 'replace');
+                  setScreen(curStatus === 'needs_profile' ? 'nickname' : 'auth');
                 }
-                setScreen('splash');
               }}
             />
           ) : (
@@ -985,7 +1314,34 @@ function NinjaPlayAppShell() {
 
               {/* Main Active Screen */}
               <div className="relative z-10 flex-1 overflow-hidden">
-                {screen === 'splash' && <SplashLoader onReady={handleBootReady} />}
+                {screen === 'splash' &&
+                  (bootRestoring ? (
+                    <div className="relative flex flex-col items-center justify-center h-full w-full px-6 text-center bg-[#0A0E17]">
+                      <ScenicBackdrop theme={progress.activeTheme} variant="splash" />
+                      <div className="relative z-10 flex flex-col items-center gap-4 max-w-[280px] w-full rounded-3xl bg-[#0E131E]/92 border border-[#DAB36C]/40 px-6 py-7 shadow-[0_24px_48px_rgba(0,0,0,0.65)]">
+                        <NinjaPlayLogo className="w-16 h-16 drop-shadow-[0_10px_20px_rgba(0,0,0,0.65)]" />
+                        <div>
+                          <h1 className="font-display font-black text-3xl tracking-wider text-embossed-gold leading-none">
+                            NINJAPLAY
+                          </h1>
+                          <p className="mt-1.5 text-[11px] font-extrabold tracking-[0.2em] text-[#DAB36C] uppercase">
+                            RESTORING SESSION...
+                          </p>
+                        </div>
+                        <div className="w-full h-2 rounded-full bg-slate-950 border border-[#DAB36C]/30 p-[1px] overflow-hidden">
+                          <div
+                            className="h-full w-2/3 rounded-full animate-pulse"
+                            style={{
+                              background:
+                                'linear-gradient(90deg, #D97706 0%, #FACC15 55%, #84CC16 100%)',
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <SplashLoader onReady={handleBootReady} />
+                  ))}
 
                 {screen === 'auth' && (
                   <AuthScreen
@@ -1000,7 +1356,16 @@ function NinjaPlayAppShell() {
                     uid={authGate.uid}
                     email={authGate.email}
                     suggestedName={authGate.displayName}
-                    onComplete={() => setScreen('home')}
+                    onComplete={() => {
+                      const target = intendedRouteRef.current;
+                      intendedRouteRef.current = { kind: 'home' };
+                      navigateTo(
+                        target.kind === 'landing' || target.kind === 'auth'
+                          ? { kind: 'home' }
+                          : target,
+                        'replace'
+                      );
+                    }}
                     onSwitchAccount={handleSignOut}
                   />
                 )}
@@ -1012,23 +1377,21 @@ function NinjaPlayAppShell() {
                     onNavigateTab={handleTabSelect}
                     onOpenOnline={() => {
                       setRanksInitialMode('online');
-                      setScreen('ranks');
+                      navigateTo({ kind: 'ranks' }, 'push');
                     }}
                     onOpenShop={(t) => setShopModalTab(t ?? 'heroes')}
                     onOpenCreateRoom={() => {
+                      activeRoomRef.current = null;
                       setActiveRoom(null);
-                      setScreen('lobby');
+                      navigateTo({ kind: 'room' }, 'push');
                     }}
-                    onQuickSelectGame={(gameId) => {
-                      setSelectedGame(gameId);
-                      setActiveLevel(progress.gameLevels[gameId] ?? 1);
-                      setScreen('map');
-                    }}
+                    onQuickSelectGame={(gameId) => navigateTo({ kind: 'map', gameId }, 'push')}
                     onClaimQuest={handleClaimQuest}
                     onToggleSound={handleToggleSound}
-                    onOpenDailySpin={() => setShowDailySpin(true)}
+                    onOpenDailySpin={() => navigateTo({ kind: 'spin' }, 'push')}
                     onOpenDrawer={() => setShowDrawer(true)}
                     onOpenQuests={() => setShowQuestsSheet(true)}
+                    onOpenPlayPass={() => setShowPlayPass(true)}
                   />
                 )}
 
@@ -1036,7 +1399,7 @@ function NinjaPlayAppShell() {
                   <TrialsScreen
                     progress={progress}
                     players={onlinePlayers}
-                    onBack={() => setScreen('home')}
+                    onBack={() => navigateTo({ kind: 'home' }, 'push')}
                     onOpenShop={() => setShopModalTab('gems')}
                     onStartTrialMatch={handleStartTrialMatch}
                     onRetryGauntlet={handleRetryGauntlet}
@@ -1052,35 +1415,35 @@ function NinjaPlayAppShell() {
                     onlineCount={onlinePlayers.length}
                     selectedGame={selectedGame}
                     onSelectGame={setSelectedGame}
-                    onBack={() => setScreen('home')}
+                    onBack={() => navigateTo({ kind: 'home' }, 'push')}
                     onOpenShop={() => setShopModalTab('gems')}
                     onOpenOnline={() => {
                       setRanksInitialMode('online');
-                      setScreen('ranks');
+                      navigateTo({ kind: 'ranks' }, 'push');
                     }}
                     onCreateRoom={handleCreateRoomFlow}
                     onJoinRoomCode={handleJoinRoomCodeFlow}
                     onStartSoloLevel={(gameId, lv) => {
                       setActiveTrial(null);
+                      activeRoomRef.current = null;
                       setActiveRoom(null);
                       setActiveRival(null);
+                      selectedGameRef.current = gameId;
                       setSelectedGame(gameId);
                       setActiveLevel(lv);
                       setScreen('playing');
                     }}
                     onStartRivalDuel={(gameId, lv, rival) => {
                       setActiveTrial(null);
+                      activeRoomRef.current = null;
                       setActiveRoom(null);
                       setActiveRival(rival);
+                      selectedGameRef.current = gameId;
                       setSelectedGame(gameId);
                       setActiveLevel(lv);
                       setScreen('playing');
                     }}
-                    onPlaySoloMap={(gameId) => {
-                      setSelectedGame(gameId);
-                      setActiveLevel(progress.gameLevels[gameId] ?? 1);
-                      setScreen('map');
-                    }}
+                    onPlaySoloMap={(gameId) => navigateTo({ kind: 'map', gameId }, 'push')}
                     launcherRequest={launcherRequest}
                     onClearLauncherRequest={() => setLauncherRequest(null)}
                   />
@@ -1090,23 +1453,26 @@ function NinjaPlayAppShell() {
                   <WorldMap
                     progress={progress}
                     gameId={selectedGame}
-                    onBack={() => setScreen('games')}
+                    onBack={() => navigateTo({ kind: 'games' }, 'push')}
                     onOpenShop={() => setShopModalTab('gems')}
                     onOpenSettings={() => setShopModalTab('themes')}
                     onOpenOnline={() => {
                       setRanksInitialMode('online');
-                      setScreen('ranks');
+                      navigateTo({ kind: 'ranks' }, 'push');
                     }}
                     onNavigateTab={handleTabSelect}
                     onOpenRivalMode={(gameId) => {
+                      selectedGameRef.current = gameId;
                       setSelectedGame(gameId);
                       setLauncherRequest({ gameId, mode: 'rival' });
-                      setScreen('games');
+                      navigateTo({ kind: 'games' }, 'push');
                     }}
                     onPlayLevel={(gameId, lv) => {
                       setActiveTrial(null);
+                      activeRoomRef.current = null;
                       setActiveRoom(null);
                       setActiveRival(null);
+                      selectedGameRef.current = gameId;
                       setSelectedGame(gameId);
                       setActiveLevel(lv);
                       setScreen('playing');
@@ -1118,13 +1484,14 @@ function NinjaPlayAppShell() {
                 {screen === 'rewards' && (
                   <RewardsHub
                     progress={progress}
-                    onBack={() => setScreen('home')}
+                    onBack={() => navigateTo({ kind: 'home' }, 'push')}
                     onOpenShop={() => setShopModalTab('gems')}
                     onOpenDrawer={() => setShowDrawer(true)}
-                    onOpenDailySpin={() => setShowDailySpin(true)}
+                    onOpenDailySpin={() => navigateTo({ kind: 'spin' }, 'push')}
                     onOpenStreakSheet={() => setShowStreakSheet(true)}
                     onTriggerDailyBox={handleTriggerDailyBox}
                     onOpenSurpriseBox={handleOpenSurpriseBox}
+                    onOpenPlayPass={() => setShowPlayPass(true)}
                   />
                 )}
 
@@ -1133,7 +1500,7 @@ function NinjaPlayAppShell() {
                     initialMode={ranksInitialMode}
                     progress={progress}
                     players={onlinePlayers}
-                    onBack={() => setScreen('home')}
+                    onBack={() => navigateTo({ kind: 'home' }, 'push')}
                     onOpenShop={() => setShopModalTab('gems')}
                     onInvitePlayer={handleInvitePlayer}
                   />
@@ -1145,11 +1512,26 @@ function NinjaPlayAppShell() {
                     initialRoom={activeRoom}
                     defaultGameId={selectedGame}
                     onlinePlayers={onlinePlayers}
-                    onBack={() => setScreen('games')}
+                    onBack={() => {
+                      const prevCode = activeRoomRef.current?.code;
+                      activeRoomRef.current = null;
+                      setActiveRoom(null);
+                      if (prevCode) {
+                        void backend.leaveRoom(prevCode, progress.playerId);
+                      }
+                      navigateTo({ kind: 'games' }, 'push');
+                    }}
+                    onRoomActive={(r) => {
+                      activeRoomRef.current = r;
+                      setActiveRoom(r);
+                      syncBrowserUrl({ kind: 'room', roomCode: r.code }, 'replace');
+                    }}
                     onLaunchMatch={(room) => {
                       setActiveTrial(null);
                       setActiveRival(null);
+                      activeRoomRef.current = room;
                       setActiveRoom(room);
+                      selectedGameRef.current = room.gameId;
                       setSelectedGame(room.gameId);
                       setActiveLevel(room.level);
                       setScreen('playing');
@@ -1178,17 +1560,30 @@ function NinjaPlayAppShell() {
                       onExit={() => {
                         const wasTrial = Boolean(activeTrialRef.current);
                         const wasRival = Boolean(activeRival);
+                        const roomCode = activeRoomRef.current?.code;
+                        activeRoomRef.current = null;
                         setActiveRoom(null);
+                        if (roomCode) {
+                          void backend.leaveRoom(roomCode, progress.playerId);
+                        }
                         setActiveTrial(null);
                         setActiveRival(null);
-                        setScreen(wasTrial ? 'trials' : wasRival ? 'games' : 'map');
+                        navigateTo(
+                          wasTrial
+                            ? { kind: 'trials' }
+                            : wasRival
+                            ? { kind: 'games' }
+                            : { kind: 'map', gameId: selectedGame },
+                          'push'
+                        );
                       }}
                       onSwitchRival={() => {
+                        activeRoomRef.current = null;
                         setActiveRoom(null);
                         setActiveTrial(null);
                         setActiveRival(null);
                         setLauncherRequest({ gameId: selectedGame, mode: 'rival' });
-                        setScreen('games');
+                        navigateTo({ kind: 'games' }, 'push');
                       }}
                       onWinLevel={handleWinLevel}
                       onTrialComplete={handleTrialComplete}
@@ -1288,9 +1683,25 @@ function NinjaPlayAppShell() {
               {showDailySpin && (
                 <DailySpinScreen
                   progress={progress}
-                  onClose={() => setShowDailySpin(false)}
+                  onClose={() => {
+                    setShowDailySpin(false);
+                    const baseRoute = screenToRoute(
+                      screenRef.current,
+                      selectedGameRef.current,
+                      activeRoomRef.current?.code,
+                      false
+                    );
+                    syncBrowserUrl(baseRoute, 'replace');
+                  }}
                   onOpenShop={() => {
                     setShowDailySpin(false);
+                    const baseRoute = screenToRoute(
+                      screenRef.current,
+                      selectedGameRef.current,
+                      activeRoomRef.current?.code,
+                      false
+                    );
+                    syncBrowserUrl(baseRoute, 'replace');
                     setShopModalTab('gems');
                   }}
                   onRecordFreeSpinStart={handleRecordFreeSpinStart}
@@ -1336,22 +1747,35 @@ function NinjaPlayAppShell() {
                   onClose={() => setShowDrawer(false)}
                   onOpenStreakSheet={() => setShowStreakSheet(true)}
                   onTriggerDailyBox={handleTriggerDailyBox}
-                  onOpenDailySpin={() => setShowDailySpin(true)}
+                  onOpenDailySpin={() => navigateTo({ kind: 'spin' }, 'push')}
                   onOpenQuestsSheet={() => setShowQuestsSheet(true)}
-                  onOpenWorldMap={() => {
-                    setActiveLevel(progress.gameLevels[selectedGame] ?? 1);
-                    setScreen('map');
-                  }}
+                  onOpenWorldMap={() => navigateTo({ kind: 'map', gameId: selectedGame }, 'push')}
                   onOpenShopThemes={() => setShopModalTab('themes')}
                   onOpenInstallApp={() => setShowInstallModal(true)}
                   onOpenLandingPage={() => {
                     setShowDrawer(false);
-                    setScreen('landing');
+                    navigateTo({ kind: 'landing' }, 'push');
                   }}
+                  onOpenPlayPass={() => setShowPlayPass(true)}
                   onToggleSound={handleToggleSound}
                   onSignOut={handleSignOut}
                 />
               )}
+
+              {/* NinjaPlay Pass Modal (z-[90]) & 10-Min Trial Expired Notice (z-[95]) */}
+              <PlayPassModal
+                isOpen={showPlayPass}
+                progress={progress}
+                onClose={() => setShowPlayPass(false)}
+                onPurchasePlan={(planId) => backend.purchasePlayPass(planId)}
+                onOpenGemStore={() => setShopModalTab('gems')}
+              />
+
+              <WelcomePassExpiredModal
+                isOpen={showWelcomePassExpiredModal}
+                onClose={() => setShowWelcomePassExpiredModal(false)}
+                onOpenPlayPass={() => setShowPlayPass(true)}
+              />
 
               {/* Cross-Platform Install Modal (z-[95]) */}
               <InstallAppModal

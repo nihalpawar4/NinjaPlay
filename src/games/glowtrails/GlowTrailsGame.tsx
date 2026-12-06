@@ -442,13 +442,13 @@ export const GlowTrailsGame: React.FC<GameComponentProps> = ({
         });
       }
 
-      // Throttled 15 Hz Multiplayer Room Packet Sync
+      // Throttled 9.5 Hz Multiplayer Room Packet Sync (8-10 Hz Spark plan budget)
       const currentRoom = liveRoomRef.current;
       if (
         currentRoom &&
         !eng.ended &&
         currentRoom.glowTrailsMatch &&
-        now - lastRoomSyncRef.current > 65
+        now - lastRoomSyncRef.current > 105
       ) {
         lastRoomSyncRef.current = now;
         const packet = eng.exportHumanPacket();

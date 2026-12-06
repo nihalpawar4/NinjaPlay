@@ -4,11 +4,16 @@ import { BoxRewardResult, BoxTier, HeroId, PetId, PlayerProgress, ThemeId } from
 import {
   CheckCircleIcon,
   ChestIcon,
+  CrownIcon,
   GemIcon,
   HamburgerIcon,
   SpinWheelIcon,
   StreakCalendarIcon,
 } from '../assets/svg/Icons';
+import {
+  getPlayPassShortBadgeLabel,
+  isPlayPassActive,
+} from '../services/playPassService';
 import { RealisticLootBoxModel } from '../components/RoyalBoxArt';
 import { FramelessUnboxingStage } from '../components/FramelessUnboxingStage';
 import { GemStoreGrid } from '../components/GemStoreGrid';
@@ -53,6 +58,7 @@ export const RewardsHub: React.FC<{
   onOpenStreakSheet: () => void;
   onTriggerDailyBox: () => void;
   onOpenSurpriseBox: (cost: number, result: BoxRewardResult, txId?: string) => void;
+  onOpenPlayPass?: () => void;
 }> = ({
   progress,
   onBack,
@@ -62,6 +68,7 @@ export const RewardsHub: React.FC<{
   onOpenStreakSheet,
   onTriggerDailyBox,
   onOpenSurpriseBox,
+  onOpenPlayPass,
 }) => {
   const {
     spendGems,
@@ -82,6 +89,7 @@ export const RewardsHub: React.FC<{
   const [dailyBoxMs, setDailyBoxMs] = useState(() =>
     getDailyBoxCooldownRemainingMs(progress)
   );
+  const [passNowMs, setPassNowMs] = useState(() => Date.now());
   const [openInfoTier, setOpenInfoTier] = useState<BoxTier | null>(null);
   const [previewHero, setPreviewHero] = useState<HeroMeta | null>(null);
   const [previewPet, setPreviewPet] = useState<PetMeta | null>(null);
@@ -96,6 +104,7 @@ export const RewardsHub: React.FC<{
     const timer = window.setInterval(() => {
       setSpinCooldownMs(getSpinCooldownRemainingMs(latestProgressRef.current));
       setDailyBoxMs(getDailyBoxCooldownRemainingMs(latestProgressRef.current));
+      setPassNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
   }, [progress]);
@@ -256,6 +265,36 @@ export const RewardsHub: React.FC<{
             </span>
           </button>
         </section>
+
+        {/* NINJAPLAY PASS PROMO / ACTIVE COUNTDOWN BANNER */}
+        {onOpenPlayPass && (
+          <button
+            type="button"
+            onClick={() => {
+              sfx.click();
+              onOpenPlayPass();
+            }}
+            className="shrink-0 w-full rounded-2xl bg-gradient-to-r from-[#261B0B] via-[#131823] to-[#1F1709] border border-[#DAB36C]/55 hover:border-[#FDE68A] px-3.5 py-2.5 flex items-center justify-between gap-2.5 shadow-md transition active:scale-[0.99]"
+          >
+            <div className="flex items-center gap-2.5 min-w-0 text-left">
+              <div className="w-9 h-9 rounded-xl bg-[#2E210C] border border-[#DAB36C]/55 flex items-center justify-center shrink-0">
+                <CrownIcon className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <p className="font-display font-black text-base tracking-wide text-[#FDE68A] leading-none truncate">
+                  NINJAPLAY PASS
+                </p>
+                <p className="text-[10.5px] font-semibold text-slate-300 truncate mt-1">
+                  {getPlayPassShortBadgeLabel(progress.playPass, passNowMs) ??
+                    'Unlock all 6 Heroes, 6 Pets & 4 Themes (20–33% OFF)'}
+                </p>
+              </div>
+            </div>
+            <span className="shrink-0 px-3 py-1 rounded-xl btn-gold-glow !py-1 text-xs tracking-wider">
+              {isPlayPassActive(progress.playPass, passNowMs) ? 'ACTIVE' : 'VIEW'}
+            </span>
+          </button>
+        )}
 
         {/* 2. CLEAN CATEGORY PILL SWITCHER */}
         <section className="shrink-0 grid grid-cols-5 gap-1 hud-panel rounded-2xl p-1.5 border border-white/15">
@@ -429,6 +468,7 @@ export const RewardsHub: React.FC<{
           <section className="shrink-0 grid grid-cols-2 gap-2.5">
             {HERO_CATALOG.map((hero) => {
               const owned = progress.unlockedHeroes.includes(hero.id);
+              const permOwned = (progress.permanentHeroes ?? ['kaze']).includes(hero.id);
               const equipped = progress.equippedHero === hero.id;
               return (
                 <button
@@ -466,7 +506,7 @@ export const RewardsHub: React.FC<{
                     </span>
                   ) : owned ? (
                     <span className="px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-600 text-[10px] font-bold text-amber-200">
-                      OWNED &bull; 360&deg; VIEW
+                      {permOwned ? 'OWNED • 360° VIEW' : 'PASS ACTIVE'}
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
@@ -484,6 +524,7 @@ export const RewardsHub: React.FC<{
           <section className="shrink-0 grid grid-cols-2 gap-2.5">
             {PET_CATALOG.map((pet) => {
               const owned = progress.unlockedPets.includes(pet.id);
+              const permOwned = (progress.permanentPets ?? ['rabbit']).includes(pet.id);
               const equipped = progress.equippedPet === pet.id;
               return (
                 <button
@@ -522,7 +563,7 @@ export const RewardsHub: React.FC<{
                     </span>
                   ) : owned ? (
                     <span className="px-2.5 py-0.5 rounded-full bg-slate-800 border border-slate-600 text-[10px] font-bold text-amber-200">
-                      OWNED &bull; PREVIEW
+                      {permOwned ? 'OWNED • PREVIEW' : 'PASS ACTIVE'}
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
@@ -547,6 +588,7 @@ export const RewardsHub: React.FC<{
             {THEME_CATALOG.map((theme) => {
               const active = progress.activeTheme === theme.id;
               const owned = progress.unlockedThemes.includes(theme.id) || theme.price === 0;
+              const permOwned = (progress.permanentThemes ?? ['sunlit-courtyard']).includes(theme.id) || theme.price === 0;
               const imgSrc = THEME_PREVIEW_IMG[theme.id];
               return (
                 <button
@@ -594,7 +636,7 @@ export const RewardsHub: React.FC<{
                       <CheckCircleIcon className="w-6 h-6" />
                     ) : owned ? (
                       <span className="px-2.5 py-1 rounded-lg bg-slate-800 border border-slate-600 text-[11px] font-bold text-amber-300">
-                        SWITCH
+                        {permOwned ? 'SWITCH' : 'PASS ACTIVE'}
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/55 text-[11px] font-extrabold text-amber-200">
