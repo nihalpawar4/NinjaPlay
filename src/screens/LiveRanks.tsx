@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { GameId, GameRoom, OnlinePlayer, PlayerProgress } from '../types/game';
 import { AvatarSvg } from '../assets/svg/AnimalAvatars';
 import { CheckCircleIcon, CrownIcon, GemIcon, TrophyIcon } from '../assets/svg/Icons';
@@ -8,6 +8,7 @@ import { RollingCounter } from '../components/RollingCounter';
 import { useFlyingGems } from '../components/FlyingGemsOverlay';
 import { getGemBalance, subscribeGemLedger } from '../services/gemLedger';
 import { backend } from '../services/backend';
+import { isPlayerLiveOnline } from '../services/presenceService';
 import { hasGoldPassCrest } from '../services/playPassService';
 import { PlayPassCrestBadge } from '../components/PlayPassModal';
 import { sfx } from '../utils/sfx';
@@ -95,7 +96,7 @@ export const LiveRanks: React.FC<{
   players: OnlinePlayer[];
   onBack: () => void;
   onOpenShop: () => void;
-  onInvitePlayer: (player: OnlinePlayer) => void;
+  onInvitePlayer: (player: OnlinePlayer) => Promise<void> | void;
   onCreateRoom?: () => void;
 }> = ({
   initialMode,
@@ -108,9 +109,12 @@ export const LiveRanks: React.FC<{
 }) => {
   const [tab, setTab] = useState<'online' | 'leaderboard'>(initialMode);
   const [gameFilter, setGameFilter] = useState<RankFilter>('global');
-  const [invitedIds, setInvitedIds] = useState<string[]>([]);
+  const [inviteStatus, setInviteStatus] = useState<Record<string, 'sending' | 'invited'>>({});
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [createdRoom, setCreatedRoom] = useState<GameRoom | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const inviteTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
 
   const { pendingVisualDelta } = useFlyingGems();
   const [ledgerBalance, setLedgerBalance] = useState<number>(() => getGemBalance());
@@ -123,6 +127,18 @@ export const LiveRanks: React.FC<{
     setLedgerBalance(getGemBalance());
     return subscribeGemLedger((bal) => setLedgerBalance(bal));
   }, []);
+
+  useEffect(() => {
+    return () => {
+      Object.values(inviteTimersRef.current).forEach((timerId) => clearTimeout(timerId));
+      inviteTimersRef.current = {};
+    };
+  }, []);
+
+  const liveOnlinePlayers = useMemo(
+    () => players.filter((p) => isPlayerLiveOnline(p)),
+    [players]
+  );
 
   const trueGems = Math.max(0, Number.isFinite(ledgerBalance) ? ledgerBalance : progress.gems);
   const displayedGems = Math.max(0, trueGems - pendingVisualDelta);
@@ -254,30 +270,81 @@ export const LiveRanks: React.FC<{
     : progress.wins;
 
   const handleQuickCreateRoom = async () => {
+    if (creatingRoom) return;
+    setStatusError(null);
+    setCreatingRoom(true);
     sfx.click();
-    if (onCreateRoom) {
-      onCreateRoom();
-      return;
+    try {
+      if (onCreateRoom) {
+        onCreateRoom();
+        return;
+      }
+      const created = await backend.createRoom(
+        progress,
+        gameFilter === 'global' ? 'bingo25' : gameFilter,
+        progress.gameLevels[gameFilter === 'global' ? 'bingo25' : gameFilter] ?? 1
+      );
+      setCreatedRoom(created);
+      navigator.clipboard?.writeText(created.code).catch(() => {});
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+      sfx.win();
+    } catch (err) {
+      sfx.error();
+      setStatusError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not create room right now.'
+      );
+    } finally {
+      setCreatingRoom(false);
     }
-    const created = await backend.createRoom(
-      progress,
-      gameFilter === 'global' ? 'bingo25' : gameFilter,
-      progress.gameLevels[gameFilter === 'global' ? 'bingo25' : gameFilter] ?? 1
-    );
-    setCreatedRoom(created);
-    navigator.clipboard?.writeText(created.code).catch(() => {});
-    setCopiedCode(true);
-    window.setTimeout(() => setCopiedCode(false), 1800);
-    sfx.win();
   };
 
-  const handleInvite = (player: OnlinePlayer) => {
+  const handleInvite = async (player: OnlinePlayer) => {
+    if (player.isSelf || player.id === progress.playerId) return;
+    if (inviteStatus[player.id] === 'sending') return;
+    setStatusError(null);
+    setInviteStatus((prev) => ({ ...prev, [player.id]: 'sending' }));
     sfx.click();
-    setInvitedIds((prev) => (prev.includes(player.id) ? prev : [...prev, player.id]));
-    if (createdRoom) {
-      backend.sendInvite(progress, createdRoom.code, createdRoom.gameId);
+    try {
+      if (createdRoom) {
+        await backend.sendInvite(
+          progress,
+          createdRoom.code,
+          createdRoom.gameId,
+          player.id,
+          createdRoom.mode ?? (createdRoom.roomFormat === 'team_2v2' ? 'team' : 'ffa')
+        );
+      } else {
+        await onInvitePlayer(player);
+      }
+      setInviteStatus((prev) => ({ ...prev, [player.id]: 'invited' }));
+      if (inviteTimersRef.current[player.id]) {
+        clearTimeout(inviteTimersRef.current[player.id]);
+      }
+      inviteTimersRef.current[player.id] = setTimeout(() => {
+        setInviteStatus((prev) => {
+          if (prev[player.id] !== 'invited') return prev;
+          const next = { ...prev };
+          delete next[player.id];
+          return next;
+        });
+        delete inviteTimersRef.current[player.id];
+      }, 4000);
+    } catch (err) {
+      sfx.error();
+      setInviteStatus((prev) => {
+        const next = { ...prev };
+        delete next[player.id];
+        return next;
+      });
+      setStatusError(
+        err instanceof Error && err.message
+          ? err.message
+          : `Could not invite ${player.name}.`
+      );
     }
-    onInvitePlayer(player);
   };
 
   return (
@@ -305,7 +372,7 @@ export const LiveRanks: React.FC<{
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
             </span>
             <span className="text-[11px] font-extrabold text-amber-50 tracking-wide tabular-nums">
-              {players.length} Online
+              {liveOnlinePlayers.length} Online
             </span>
           </div>
         </div>
@@ -396,18 +463,24 @@ export const LiveRanks: React.FC<{
 
               <button
                 type="button"
+                disabled={creatingRoom}
                 onClick={handleQuickCreateRoom}
-                className="btn-gold-glow !py-2 px-3.5 rounded-xl text-xs tracking-wider whitespace-nowrap shrink-0"
+                className="btn-gold-glow !py-2 px-3.5 rounded-xl text-xs tracking-wider whitespace-nowrap shrink-0 disabled:opacity-60"
               >
-                CREATE ROOM
+                {creatingRoom ? 'CREATING...' : 'CREATE ROOM'}
               </button>
             </div>
+            {statusError && (
+              <p className="mt-2 rounded-lg border border-rose-500/40 bg-rose-950/75 px-3 py-1.5 text-[11px] font-bold text-rose-200">
+                {statusError}
+              </p>
+            )}
           </div>
 
           {/* Active Players Scrollable List */}
           <div className="flex-1 min-h-0 overflow-y-auto ninja-scroll px-4 space-y-2 pb-[110px]">
-            {players.map((p) => {
-              const invited = invitedIds.includes(p.id);
+            {liveOnlinePlayers.map((p) => {
+              const status = inviteStatus[p.id];
               const isSelf = Boolean(p.isSelf || p.id === progress.playerId);
               return (
                 <div
@@ -452,18 +525,22 @@ export const LiveRanks: React.FC<{
                   {!isSelf && (
                     <button
                       type="button"
-                      disabled={invited}
+                      disabled={status === 'sending' || status === 'invited'}
                       onClick={() => handleInvite(p)}
                       className={`px-3.5 py-1.5 rounded-xl text-xs font-display font-black tracking-wider shrink-0 transition ${
-                        invited
+                        status === 'invited'
                           ? 'inline-flex items-center gap-1 bg-emerald-950/85 border border-emerald-500/55 text-emerald-300'
+                          : status === 'sending'
+                          ? 'bg-amber-400/55 text-slate-950'
                           : 'btn-gold-glow !py-1.5'
                       }`}
                     >
-                      {invited ? (
+                      {status === 'sending' ? (
+                        'SENDING...'
+                      ) : status === 'invited' ? (
                         <>
                           <CheckCircleIcon className="w-3.5 h-3.5" />
-                          SENT
+                          INVITED
                         </>
                       ) : (
                         'INVITE'
@@ -473,7 +550,7 @@ export const LiveRanks: React.FC<{
                 </div>
               );
             })}
-            {players.length <= 1 && (
+            {liveOnlinePlayers.length <= 1 && (
               <div className="rounded-2xl bg-slate-950/75 border border-amber-300/25 px-3.5 py-3 text-center">
                 <p className="text-[11px] font-bold text-amber-100/85">
                   Tap CREATE ROOM above and share the 6-character Room Code to play live with friends!

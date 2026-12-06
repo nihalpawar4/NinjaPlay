@@ -14,6 +14,7 @@ import { BackRoundButton, GemsPill } from '../components/HudChrome';
 import { HelpGuideButton, HowToPlayModal } from '../components/HowToPlayModal';
 import { GAMES_CATALOG } from '../games/registry';
 import { backend } from '../services/backend';
+import { isPlayerLiveOnline } from '../services/presenceService';
 import { sfx } from '../utils/sfx';
 
 export const RoomLobby: React.FC<{
@@ -38,8 +39,10 @@ export const RoomLobby: React.FC<{
   const [room, setRoom] = useState<GameRoom | null>(initialRoom);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [copied, setCopied] = useState(false);
-  const [invitedIds, setInvitedIds] = useState<Record<string, boolean>>({});
+  const [inviteStatus, setInviteStatus] = useState<Record<string, 'sending' | 'invited'>>({});
+  const [roomBusy, setRoomBusy] = useState<'create' | 'join' | null>(null);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
+  const inviteTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const onLaunchRef = useRef(onLaunchMatch);
   onLaunchRef.current = onLaunchMatch;
   const onRoomActiveRef = useRef(onRoomActive);
@@ -56,6 +59,13 @@ export const RoomLobby: React.FC<{
       onRoomActiveRef.current?.(room);
     }
   }, [room]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(inviteTimersRef.current).forEach((timerId) => clearTimeout(timerId));
+      inviteTimersRef.current = {};
+    };
+  }, []);
 
   useEffect(() => {
     if (!room?.code) return;
@@ -77,32 +87,58 @@ export const RoomLobby: React.FC<{
   }, [room?.code]);
 
   const handleCreate = async () => {
+    if (roomBusy) return;
+    setRoomBusy('create');
     sfx.click();
-    const created = await backend.createRoom(
-      progress,
-      defaultGameId,
-      progress.gameLevels[defaultGameId] ?? 1
-    );
-    setRoom(created);
-    onNotify(`Created Room ${created.code}`);
+    try {
+      const created = await backend.createRoom(
+        progress,
+        defaultGameId,
+        progress.gameLevels[defaultGameId] ?? 1
+      );
+      setRoom(created);
+      onNotify(`Created Room ${created.code}`);
+    } catch (err) {
+      sfx.error();
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not create room right now.'
+      );
+    } finally {
+      setRoomBusy(null);
+    }
   };
 
   const handleJoin = async () => {
+    if (roomBusy) return;
     const code = joinCodeInput.trim().toUpperCase();
     if (code.length < 4) {
       sfx.error();
       onNotify('Enter a valid 6-character room code');
       return;
     }
-    const joined = await backend.joinRoom(code, progress);
-    if (!joined) {
+    setRoomBusy('join');
+    try {
+      const joined = await backend.joinRoom(code, progress);
+      if (!joined) {
+        sfx.error();
+        onNotify(`Room ${code} not found`);
+        return;
+      }
+      sfx.reward();
+      setRoom(joined);
+      onNotify(`Joined Room ${joined.code}!`);
+    } catch (err) {
       sfx.error();
-      onNotify(`Room ${code} not found`);
-      return;
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : `Could not join Room ${code}.`
+      );
+    } finally {
+      setRoomBusy(null);
     }
-    sfx.reward();
-    setRoom(joined);
-    onNotify(`Joined Room ${joined.code}!`);
   };
 
   const handleToggleRoomFormat = async (fmt: RoomFormat) => {
@@ -120,11 +156,45 @@ export const RoomLobby: React.FC<{
   };
 
   const handleInviteFriend = async (player: OnlinePlayer) => {
-    if (!room) return;
-    sfx.reward();
-    await backend.sendInvite(progress, room.code, room.gameId, player.id);
-    setInvitedIds((prev) => ({ ...prev, [player.id]: true }));
-    onNotify(`Invited ${player.name} to Room ${room.code}`);
+    if (!room || player.isSelf || player.id === progress.playerId) return;
+    if (inviteStatus[player.id] === 'sending') return;
+    setInviteStatus((prev) => ({ ...prev, [player.id]: 'sending' }));
+    try {
+      sfx.reward();
+      await backend.sendInvite(
+        progress,
+        room.code,
+        room.gameId,
+        player.id,
+        room.mode ?? (room.roomFormat === 'team_2v2' ? 'team' : 'ffa')
+      );
+      setInviteStatus((prev) => ({ ...prev, [player.id]: 'invited' }));
+      if (inviteTimersRef.current[player.id]) {
+        clearTimeout(inviteTimersRef.current[player.id]);
+      }
+      inviteTimersRef.current[player.id] = setTimeout(() => {
+        setInviteStatus((prev) => {
+          if (prev[player.id] !== 'invited') return prev;
+          const next = { ...prev };
+          delete next[player.id];
+          return next;
+        });
+        delete inviteTimersRef.current[player.id];
+      }, 4000);
+      onNotify(`Invited ${player.name} to Room ${room.code}`);
+    } catch (err) {
+      sfx.error();
+      setInviteStatus((prev) => {
+        const next = { ...prev };
+        delete next[player.id];
+        return next;
+      });
+      onNotify(
+        err instanceof Error && err.message
+          ? err.message
+          : `Could not invite ${player.name}.`
+      );
+    }
   };
 
   const handleCopy = () => {
@@ -410,37 +480,59 @@ export const RoomLobby: React.FC<{
             </div>
 
             {/* Invite Live Online Friends from /presence */}
-            {isHost && onlinePlayers.some((op) => !op.isSelf && !room.players.some((rp) => rp.id === op.id)) && (
+            {isHost &&
+              onlinePlayers.some(
+                (op) =>
+                  isPlayerLiveOnline(op) &&
+                  !op.isSelf &&
+                  op.id !== progress.playerId &&
+                  !room.players.some((rp) => rp.id === op.id)
+              ) && (
               <div className="pt-2 border-t border-white/10 space-y-1.5">
                 <p className="text-[10px] font-extrabold tracking-widest text-[#DAB36C] uppercase">
                   INVITE LIVE NINJAS
                 </p>
                 <div className="flex gap-1.5 overflow-x-auto ninja-scroll pb-0.5">
                   {onlinePlayers
-                    .filter((op) => !op.isSelf && !room.players.some((rp) => rp.id === op.id))
+                    .filter(
+                      (op) =>
+                        isPlayerLiveOnline(op) &&
+                        !op.isSelf &&
+                        op.id !== progress.playerId &&
+                        !room.players.some((rp) => rp.id === op.id)
+                    )
                     .slice(0, 6)
-                    .map((op) => (
-                      <div
-                        key={op.id}
-                        className="shrink-0 rounded-xl bg-slate-900/90 border border-slate-700/80 px-2.5 py-1.5 flex items-center gap-2"
-                      >
-                        <span className="text-xs font-bold text-slate-100 max-w-[84px] truncate">
-                          {op.name}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={Boolean(invitedIds[op.id])}
-                          onClick={() => handleInviteFriend(op)}
-                          className={`px-2 py-0.5 rounded-lg text-[10px] font-display font-black tracking-wider ${
-                            invitedIds[op.id]
-                              ? 'bg-emerald-700/60 text-emerald-200'
-                              : 'bg-amber-400 text-slate-950'
-                          }`}
+                    .map((op) => {
+                      const status = inviteStatus[op.id];
+                      return (
+                        <div
+                          key={op.id}
+                          className="shrink-0 rounded-xl bg-slate-900/90 border border-slate-700/80 px-2.5 py-1.5 flex items-center gap-2"
                         >
-                          {invitedIds[op.id] ? 'SENT' : 'INVITE'}
-                        </button>
-                      </div>
-                    ))}
+                          <span className="text-xs font-bold text-slate-100 max-w-[84px] truncate">
+                            {op.name}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={status === 'sending' || status === 'invited'}
+                            onClick={() => handleInviteFriend(op)}
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-display font-black tracking-wider ${
+                              status === 'invited'
+                                ? 'bg-emerald-700/60 text-emerald-200'
+                                : status === 'sending'
+                                ? 'bg-amber-400/50 text-slate-950'
+                                : 'bg-amber-400 text-slate-950'
+                            }`}
+                          >
+                            {status === 'sending'
+                              ? 'SENDING...'
+                              : status === 'invited'
+                              ? 'INVITED'
+                              : 'INVITE'}
+                          </button>
+                        </div>
+                      );
+                    })}
                 </div>
               </div>
             )}

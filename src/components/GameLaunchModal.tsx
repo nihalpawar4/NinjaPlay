@@ -190,9 +190,13 @@ export const GameLaunchModal: React.FC<GameLaunchModalProps> = ({
     try {
       await onCreateRoom(gameId, roomFormat, unlockedLevel);
       onClose();
-    } catch {
+    } catch (err) {
       sfx.error();
-      setRoomError('Could not create room right now. Please try again.');
+      setRoomError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not create room right now. Please try again.'
+      );
     } finally {
       setRoomBusy(null);
     }
@@ -216,9 +220,13 @@ export const GameLaunchModal: React.FC<GameLaunchModalProps> = ({
       } else {
         onClose();
       }
-    } catch {
+    } catch (err) {
       sfx.error();
-      setRoomError('Could not join room right now.');
+      setRoomError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not join room right now.'
+      );
     } finally {
       setRoomBusy(null);
     }

@@ -669,17 +669,25 @@ export interface OnlinePlayer {
   wishlist?: Record<string, boolean>;
   hasActivePass?: boolean;
   playPassType?: PlayPassType;
+  online?: boolean;
+  lastActiveAt?: number;
+  equippedHero?: HeroId;
 }
 
 export interface RoomParticipant {
   id: string;
+  uid?: string;
   name: string;
+  nickname?: string;
   avatarId: AvatarId;
+  heroId?: HeroId;
+  petId?: PetId;
   level: number;
   ready: boolean;
   isHost: boolean;
   isBot?: boolean;
   team?: RoomTeamId;
+  joinedAt?: number;
 }
 
 export interface BingoParticipantState {
@@ -716,9 +724,11 @@ export interface BingoMatchState {
 export interface GameRoom {
   code: string;
   hostId: string;
+  hostUid?: string;
   gameId: GameId;
   gameMode?: StackStormMode;
   roomFormat?: RoomFormat;
+  mode?: 'ffa' | 'team';
   level: number;
   status: 'waiting' | 'playing' | 'finished';
   players: RoomParticipant[];
@@ -727,16 +737,23 @@ export interface GameRoom {
   glowTrailsMatch?: GlowTrailsMatchState;
   monsoonLaneMatch?: MonsoonLaneMatchState;
   marbleRushMatch?: MarbleRushMatchState;
+  createdAt?: number;
   updatedAt: number;
 }
 
 export interface RoomInvite {
   id: string;
+  fromUid?: string;
   fromName: string;
+  fromNickname?: string;
   fromAvatar: AvatarId;
+  fromHeroId?: HeroId;
   roomCode: string;
   gameId: GameId;
+  gameTitle?: string;
+  mode?: 'ffa' | 'team';
   createdAt: number;
+  expiresAt?: number;
 }
 
 export interface BoxRewardResult {

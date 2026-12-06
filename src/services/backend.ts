@@ -7,10 +7,14 @@ import {
   checkNicknameAvailable as checkNicknameAvailableRtdb,
   completeNicknameSetup as completeNicknameSetupRtdb,
   createAccountWithEmail as createAccountWithEmailRtdb,
+  createRoomInRtdb,
   expirePlayPassInRtdb,
+  joinRoomInRtdb,
+  normalizeRoomFromRtdb,
   purchasePlayPassInRtdb,
   readUserGateData,
   saveUserProfileToRtdb,
+  sendInviteInRtdb,
   sendPasswordReset as sendPasswordResetRtdb,
   setWishlistNotify as setWishlistNotifyRtdb,
   signInWithEmail as signInWithEmailRtdb,
@@ -18,8 +22,18 @@ import {
   signOutUserSession,
   subscribeHardAuthGate,
   syncRtdbGemTransaction,
+  toRtdbRoomPayload,
+  verifyActiveRoomInRtdb,
   type AuthGateSnapshot,
 } from './rtdbService';
+import {
+  getServerNow,
+  isPlayerLiveOnline,
+  isPresenceVisibilityForeground,
+  presenceService,
+  sanitizeForRtdb,
+} from './presenceService';
+import { GAMES_CATALOG } from '../games/registry';
 import {
   get,
   limitToLast,
@@ -304,7 +318,6 @@ class NinjaBackendService {
   private rtdbPresenceMap = new Map<string, OnlinePlayer>();
 
   private saveDebounceTimer: number | null = null;
-  private lastPresenceWriteAt = 0;
 
   constructor() {
     if (typeof window !== 'undefined') {
@@ -710,88 +723,48 @@ class NinjaBackendService {
   public publishPresence(
     progress: PlayerProgress,
     status: OnlinePlayer['status'],
-    force = false
+    _force = false
   ): void {
-    const prevStatus = this.currentPresenceStatus;
     this.currentPresenceStatus = status;
-
-    const now = Date.now();
-    const uid = auth.currentUser?.uid || progress.playerId;
-    const passActive = isPlayPassActive(progress.playPass);
-    const entry: OnlinePlayer = {
-      id: uid,
-      name: progress.playerName,
-      avatarId: progress.avatarId,
-      level: progress.level,
-      wins: progress.wins,
-      gems: progress.gems,
-      hasActivePass: hasGoldPassCrest(progress.playPass),
-      playPassType: passActive ? progress.playPass?.type ?? 'none' : 'none',
-      status,
-      favoriteGame:
-        status === 'Stack Storm'
-          ? 'stackstorm'
-          : status === 'Glow Trails'
-          ? 'glowtrails'
-          : status === 'Monsoon Lane'
-          ? 'monsoonlane'
-          : status === 'Marble Rush'
-          ? 'marblerush'
-          : 'bingo25',
-      stackStormWins: progress.stackStormWins ?? 0,
-      stackStormBestHeightM: progress.stackStormBestHeightM ?? 0,
-      glowTrailsWins: progress.glowTrailsWins ?? 0,
-      glowTrailsBestPct: progress.glowTrailsBestPct ?? 0,
-      monsoonLaneWins: progress.monsoonLaneWins ?? 0,
-      monsoonLaneBestKites: progress.monsoonLaneBestKites ?? 0,
-      marbleRushWins: progress.marbleRushWins ?? 0,
-      marbleRushBestTimeSec: progress.marbleRushBestTimeSec ?? 0,
-      isSelf: true,
-      lastSeen: now,
-    };
-
-    this.rtdbPresenceMap.set(uid, entry);
+    presenceService.bindLifecycle(progress, status);
     this.emitCombinedPlayers();
-
-    if (typeof window === 'undefined' || !auth.currentUser) return;
-    if (!force && prevStatus === status && now - this.lastPresenceWriteAt < 12000) {
-      return;
-    }
-    this.lastPresenceWriteAt = now;
-
-    try {
-      const pRef = ref(rtdb, `presence/${uid}`);
-      set(pRef, { ...entry, isSelf: false }).catch(() => {});
-      onDisconnect(pRef).remove().catch(() => {});
-    } catch {
-      // ignore network error
-    }
   }
 
   private buildCombinedPlayers(): OnlinePlayer[] {
     const self = this.readCacheProgress();
     const selfUid = auth.currentUser?.uid || self.playerId;
     const merged = new Map<string, OnlinePlayer>();
-    const now = Date.now();
+    const serverNow = getServerNow();
 
     for (const lb of this.rtdbLeaderboardMap.values()) {
-      merged.set(lb.id, { ...lb, isSelf: lb.id === selfUid });
+      merged.set(lb.id, {
+        ...lb,
+        online: false,
+        lastActiveAt: 0,
+        isSelf: lb.id === selfUid,
+      });
     }
     for (const pr of this.rtdbPresenceMap.values()) {
-      if (now - pr.lastSeen > 120000 && pr.id !== selfUid) continue;
+      if (!isPlayerLiveOnline(pr, serverNow)) continue;
       const existing = merged.get(pr.id);
       merged.set(pr.id, {
         ...(existing ?? pr),
         ...pr,
+        online: true,
+        lastActiveAt: pr.lastActiveAt ?? pr.lastSeen,
         isSelf: pr.id === selfUid,
       });
     }
 
-    // Ensure authenticated current player is always up-to-date in live list
+    const foregroundSelf = Boolean(
+      auth.currentUser && !auth.currentUser.isAnonymous && isPresenceVisibilityForeground()
+    );
+
     merged.set(selfUid, {
       id: selfUid,
       name: self.playerName,
       avatarId: self.avatarId,
+      equippedHero: self.equippedHero,
       level: self.level,
       wins: self.wins,
       gems: getGemBalance(),
@@ -816,8 +789,10 @@ class NinjaBackendService {
       monsoonLaneBestKites: self.monsoonLaneBestKites ?? 0,
       marbleRushWins: self.marbleRushWins ?? 0,
       marbleRushBestTimeSec: self.marbleRushBestTimeSec ?? 0,
+      online: foregroundSelf,
+      lastActiveAt: foregroundSelf ? serverNow : 0,
       isSelf: true,
-      lastSeen: now,
+      lastSeen: foregroundSelf ? serverNow : 0,
     });
 
     return Array.from(merged.values());
@@ -838,29 +813,10 @@ class NinjaBackendService {
       };
     }
 
-    const heartbeat = window.setInterval(() => {
-      const p = this.readCacheProgress();
-      this.publishPresence(p, this.currentPresenceStatus, true);
-    }, 30000);
-
-    // Spark-friendly bounded queries (`limitToLast`)
-    const presenceQuery = query(ref(rtdb, 'presence'), limitToLast(40));
-    const unsubPresence = onValue(
-      presenceQuery,
-      (snap) => {
-        this.rtdbPresenceMap.clear();
-        const val = snap.val() as Record<string, OnlinePlayer> | null;
-        if (val) {
-          const selfId = auth.currentUser?.uid || this.readCacheProgress().playerId;
-          Object.values(val).forEach((p) => {
-            if (!p?.id || !p?.name) return;
-            this.rtdbPresenceMap.set(p.id, { ...p, isSelf: p.id === selfId });
-          });
-        }
-        this.emitCombinedPlayers();
-      },
-      () => {}
-    );
+    const unsubPresence = presenceService.subscribePresenceFeed((feedMap) => {
+      this.rtdbPresenceMap = feedMap;
+      this.emitCombinedPlayers();
+    });
 
     const lbQuery = query(ref(rtdb, 'leaderboard'), orderByChild('wins'), limitToLast(25));
     const unsubLb = onValue(
@@ -891,6 +847,8 @@ class NinjaBackendService {
               monsoonLaneBestKites: d.monsoonLaneBestKites ?? 0,
               marbleRushWins: d.marbleRushWins ?? 0,
               marbleRushBestTimeSec: d.marbleRushBestTimeSec ?? 0,
+              online: false,
+              lastActiveAt: 0,
               isSelf: d.id === selfId,
               lastSeen: d.lastSeen ?? Date.now(),
             });
@@ -901,22 +859,8 @@ class NinjaBackendService {
       () => {}
     );
 
-    const connRef = ref(rtdb, '.info/connected');
-    const unsubConn = onValue(
-      connRef,
-      (snap) => {
-        if (snap.val() === true && auth.currentUser && !auth.currentUser.isAnonymous) {
-          const curP = this.readCacheProgress();
-          this.publishPresence(curP, this.currentPresenceStatus, true);
-        }
-      },
-      () => {}
-    );
-
     return () => {
-      window.clearInterval(heartbeat);
       this.presenceListeners.delete(cb);
-      unsubConn();
       unsubPresence();
       unsubLb();
     };
@@ -949,15 +893,6 @@ class NinjaBackendService {
     if (cbs) cbs.forEach((cb) => cb(room));
   }
 
-  private generateRoomCode(): string {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let code = '';
-    for (let i = 0; i < 6; i++) {
-      code += chars[Math.floor(Math.random() * chars.length)];
-    }
-    return code;
-  }
-
   public async createRoom(
     progress: PlayerProgress,
     gameId: GameId = 'bingo25',
@@ -965,113 +900,52 @@ class NinjaBackendService {
     gameMode?: StackStormMode,
     roomFormat: RoomFormat = 'ffa'
   ): Promise<GameRoom> {
-    const uid = auth.currentUser?.uid || progress.playerId;
-    const code = this.generateRoomCode();
-    const room: GameRoom = {
-      code,
-      hostId: uid,
+    const room = await createRoomInRtdb({
+      progress,
       gameId,
-      gameMode: gameId === 'stackstorm' ? gameMode ?? (roomFormat === 'team_2v2' ? 'coop' : 'versus') : undefined,
-      roomFormat,
       level,
-      status: 'waiting',
-      players: [
-        {
-          id: uid,
-          name: progress.playerName,
-          avatarId: progress.avatarId,
-          level: progress.level,
-          ready: true,
-          isHost: true,
-          team: roomFormat === 'team_2v2' ? 'gold' : undefined,
-        },
-      ],
-      updatedAt: Date.now(),
-    };
-
+      gameMode,
+      roomFormat,
+    });
     this.writeCacheRoom(room);
-    await set(ref(rtdb, `rooms/${code}`), room).catch(() => {});
     return room;
   }
 
   public async joinRoom(codeRaw: string, progress: PlayerProgress): Promise<GameRoom | null> {
-    const code = codeRaw.trim().toUpperCase();
-    if (!code) return null;
-
-    let room: GameRoom | null = null;
-    try {
-      const snap = await get(ref(rtdb, `rooms/${code}`));
-      if (snap.exists()) {
-        room = snap.val() as GameRoom;
-      }
-    } catch {
-      // fallback check
+    const joined = await joinRoomInRtdb({ codeRaw, progress });
+    if (joined) {
+      this.writeCacheRoom(joined);
     }
-    if (!room) room = this.readCacheRooms()[code] ?? null;
-    if (!room) return null;
-
-    const uid = auth.currentUser?.uid || progress.playerId;
-    const alreadyIn = room.players.some((p) => p.id === uid);
-    const goldCount = room.players.filter((p) => p.team === 'gold').length;
-    const emeraldCount = room.players.filter((p) => p.team === 'emerald').length;
-    const balancedTeam: RoomTeamId | undefined =
-      room.roomFormat === 'team_2v2'
-        ? goldCount <= emeraldCount
-          ? 'gold'
-          : 'emerald'
-        : undefined;
-
-    const updatedPlayers = alreadyIn
-      ? room.players
-      : [
-          ...room.players.slice(0, 4),
-          {
-            id: uid,
-            name: progress.playerName,
-            avatarId: progress.avatarId,
-            level: progress.level,
-            ready: false,
-            isHost: false,
-            team: balancedTeam,
-          },
-        ];
-
-    const updatedRoom: GameRoom = {
-      ...room,
-      players: updatedPlayers,
-      updatedAt: Date.now(),
-    };
-
-    this.writeCacheRoom(updatedRoom);
-    await set(ref(rtdb, `rooms/${code}`), updatedRoom).catch(() => {});
-    return updatedRoom;
+    return joined;
   }
 
   public async leaveRoom(code: string, playerId: string): Promise<void> {
     if (!code || !playerId) return;
     const upper = code.trim().toUpperCase();
     try {
+      await onDisconnect(ref(rtdb, `rooms/${upper}/players/${playerId}`)).cancel().catch(() => {});
+      await remove(ref(rtdb, `rooms/${upper}/players/${playerId}`)).catch(() => {});
       await runTransaction(ref(rtdb, `rooms/${upper}`), (cur) => {
         if (!cur || typeof cur !== 'object') return null;
-        const room = cur as GameRoom;
-        const remaining = Array.isArray(room.players)
-          ? room.players.filter((p) => p.id !== playerId)
-          : [];
+        const normalized = normalizeRoomFromRtdb(cur);
+        if (!normalized) return null;
+        const remaining = normalized.players.filter((p) => p.id !== playerId);
         if (remaining.length === 0) {
           return null;
         }
-        const hostStillHere = remaining.some((p) => p.id === room.hostId);
-        const nextPlayers = remaining.map((p, idx) => ({
-          ...p,
-          isHost: hostStillHere ? p.id === room.hostId : idx === 0,
-        }));
-        const nextHostId = hostStillHere ? room.hostId : nextPlayers[0].id;
-        return {
-          ...room,
+        const hostStillHere = remaining.some((p) => p.id === normalized.hostId);
+        const nextHostId = hostStillHere ? normalized.hostId : remaining[0].id;
+        const nextRoom: GameRoom = {
+          ...normalized,
           hostId: nextHostId,
-          players: nextPlayers,
+          hostUid: nextHostId,
+          players: remaining.map((p) => ({
+            ...p,
+            isHost: p.id === nextHostId,
+          })),
           updatedAt: Date.now(),
         };
+        return toRtdbRoomPayload(nextRoom);
       });
     } catch {
       // ignore network error on leave cleanup
@@ -1092,7 +966,7 @@ class NinjaBackendService {
     let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
     try {
       const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = snap.val() as GameRoom;
+      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
     } catch {
       // ignore
     }
@@ -1105,6 +979,7 @@ class NinjaBackendService {
     const updated: GameRoom = {
       ...room,
       roomFormat,
+      mode: roomFormat === 'team_2v2' ? 'team' : 'ffa',
       players: nextPlayers,
       updatedAt: Date.now(),
     };
@@ -1121,7 +996,7 @@ class NinjaBackendService {
     let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
     try {
       const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = snap.val() as GameRoom;
+      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
     } catch {
       // ignore
     }
@@ -1146,7 +1021,9 @@ class NinjaBackendService {
   public async updateRoom(room: GameRoom): Promise<void> {
     const stamped = { ...room, updatedAt: Date.now() };
     this.writeCacheRoom(stamped);
-    await update(ref(rtdb, `rooms/${room.code}`), stamped).catch(() => {});
+    await update(ref(rtdb, `rooms/${room.code}`), toRtdbRoomPayload(stamped)).catch((err) => {
+      console.error(`[RTDB RoomUpdate] rooms/${room.code}:`, err);
+    });
   }
 
   public async togglePlayerReady(code: string, playerId: string): Promise<GameRoom | null> {
@@ -1154,7 +1031,7 @@ class NinjaBackendService {
     let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
     try {
       const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = snap.val() as GameRoom;
+      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
     } catch {
       // ignore
     }
@@ -1175,7 +1052,10 @@ class NinjaBackendService {
     packet: GlowSpiritPacket
   ): Promise<void> {
     const upper = code.toUpperCase();
-    await set(ref(rtdb, `rooms/${upper}/glowTrailsMatch/packets/${playerId}`), packet).catch(() => {});
+    await set(
+      ref(rtdb, `rooms/${upper}/glowTrailsMatch/packets/${playerId}`),
+      sanitizeForRtdb(packet)
+    ).catch(() => {});
   }
 
   public async updateMonsoonPacket(
@@ -1184,7 +1064,10 @@ class NinjaBackendService {
     packet: MonsoonPlayerPacket
   ): Promise<void> {
     const upper = code.toUpperCase();
-    await set(ref(rtdb, `rooms/${upper}/monsoonLaneMatch/packets/${playerId}`), packet).catch(() => {});
+    await set(
+      ref(rtdb, `rooms/${upper}/monsoonLaneMatch/packets/${playerId}`),
+      sanitizeForRtdb(packet)
+    ).catch(() => {});
   }
 
   public async updateMarblePacket(
@@ -1193,7 +1076,10 @@ class NinjaBackendService {
     packet: MarblePlayerPacket
   ): Promise<void> {
     const upper = code.toUpperCase();
-    await set(ref(rtdb, `rooms/${upper}/marbleRushMatch/packets/${playerId}`), packet).catch(() => {});
+    await set(
+      ref(rtdb, `rooms/${upper}/marbleRushMatch/packets/${playerId}`),
+      sanitizeForRtdb(packet)
+    ).catch(() => {});
   }
 
   public async startRoomMatch(code: string): Promise<GameRoom | null> {
@@ -1201,7 +1087,7 @@ class NinjaBackendService {
     let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
     try {
       const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = snap.val() as GameRoom;
+      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
     } catch {
       // ignore
     }
@@ -1391,9 +1277,13 @@ class NinjaBackendService {
       ref(rtdb, `rooms/${upper}`),
       (snap) => {
         if (snap.exists()) {
-          const room = snap.val() as GameRoom;
-          this.writeCacheRoom(room);
-          cb(room);
+          const room = normalizeRoomFromRtdb(snap.val());
+          if (room) {
+            this.writeCacheRoom(room);
+            cb(room);
+          }
+        } else {
+          cb(null);
         }
       },
       () => {}
@@ -1405,24 +1295,30 @@ class NinjaBackendService {
     };
   }
 
+  public async verifyActiveRoom(roomCode: string): Promise<GameRoom | null> {
+    return verifyActiveRoomInRtdb(roomCode);
+  }
+
   public async sendInvite(
     from: PlayerProgress,
     roomCode: string,
     gameId: GameId,
-    toPlayerId?: string
+    toPlayerId?: string,
+    mode: 'ffa' | 'team' = 'ffa'
   ): Promise<RoomInvite> {
-    const invite: RoomInvite = {
-      id: `inv_${Date.now()}`,
-      fromName: from.playerName,
-      fromAvatar: from.avatarId,
+    const gameMeta = GAMES_CATALOG.find((g) => g.id === gameId);
+    const gameTitle = gameMeta?.name ?? gameId.toUpperCase();
+    if (!toPlayerId) {
+      throw new Error('Select a friend to invite.');
+    }
+    return sendInviteInRtdb({
+      from,
       roomCode,
       gameId,
-      createdAt: Date.now(),
-    };
-    if (toPlayerId) {
-      await set(ref(rtdb, `invites/${toPlayerId}/${invite.id}`), invite).catch(() => {});
-    }
-    return invite;
+      gameTitle,
+      mode,
+      toUid: toPlayerId,
+    });
   }
 
   public async dismissInvite(playerId: string, inviteId: string): Promise<void> {
@@ -1433,6 +1329,8 @@ class NinjaBackendService {
   public subscribeInvites(cb: (invite: RoomInvite) => void): () => void {
     if (typeof window === 'undefined') return () => {};
     let activeUnsub: (() => void) | null = null;
+    const processedInvalid = new Set<string>();
+
     const attachForUid = (uid: string | null) => {
       activeUnsub?.();
       activeUnsub = null;
@@ -1443,10 +1341,32 @@ class NinjaBackendService {
         (snap) => {
           const val = snap.val() as Record<string, RoomInvite> | null;
           if (!val) return;
-          const newest = Object.values(val).sort((a, b) => b.createdAt - a.createdAt)[0];
-          if (newest && Date.now() - newest.createdAt < 180000) {
-            cb(newest);
+          const serverNow = getServerNow();
+          const sorted = Object.entries(val)
+            .map(([key, item]) => ({ ...item, id: item.id || key }))
+            .sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
+
+          const candidate = sorted[0];
+          if (!candidate || processedInvalid.has(candidate.id)) return;
+
+          const createdAt = Number(candidate.createdAt ?? 0);
+          const expiresAt = Number(candidate.expiresAt ?? 0);
+          const expiredByAge = createdAt > 0 && serverNow - createdAt > 180_000;
+          const expiredByExp = expiresAt > 0 && serverNow > expiresAt;
+          if (expiredByAge || expiredByExp) {
+            processedInvalid.add(candidate.id);
+            void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+            return;
           }
+
+          void verifyActiveRoomInRtdb(candidate.roomCode).then((activeRoom) => {
+            if (!activeRoom) {
+              processedInvalid.add(candidate.id);
+              void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+              return;
+            }
+            cb(candidate);
+          });
         },
         () => {}
       );

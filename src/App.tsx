@@ -82,8 +82,9 @@ import { RoomLobby } from './screens/RoomLobby';
 import { BottomNav } from './components/BottomNav';
 import { ShopSettingsModal } from './components/ShopSettingsModal';
 import { PlayPassModal, WelcomePassExpiredModal } from './components/PlayPassModal';
-import { AvatarSvg } from './assets/svg/AnimalAvatars';
+import { InviteToast } from './components/InviteToast';
 import { NinjaPlayLogo } from './assets/svg/NinjaPlayLogo';
+import { isPlayerLiveOnline } from './services/presenceService';
 import {
   ParsedAppRoute,
   parseAppLocation,
@@ -194,6 +195,7 @@ function NinjaPlayAppShell() {
   } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [incomingInvite, setIncomingInvite] = useState<RoomInvite | null>(null);
+  const [inviteBusy, setInviteBusy] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -851,29 +853,95 @@ function NinjaPlayAppShell() {
   };
 
   const handleInvitePlayer = async (player: OnlinePlayer) => {
-    let room = activeRoom;
-    if (!room) {
-      room = await backend.createRoom(progress, 'bingo25', progress.gameLevels.bingo25 ?? 1);
-      activeRoomRef.current = room;
-      setActiveRoom(room);
+    if (player.isSelf || player.id === progress.playerId) return;
+    let room = activeRoomRef.current ?? activeRoom;
+    let createdFresh = false;
+    try {
+      if (!room) {
+        const gameId = selectedGameRef.current || 'marblerush';
+        room = await backend.createRoom(
+          progress,
+          gameId,
+          progress.gameLevels[gameId] ?? 1,
+          undefined,
+          'ffa'
+        );
+        activeRoomRef.current = room;
+        setActiveRoom(room);
+        createdFresh = true;
+      }
+      await backend.sendInvite(
+        progress,
+        room.code,
+        room.gameId,
+        player.id,
+        room.mode ?? (room.roomFormat === 'team_2v2' ? 'team' : 'ffa')
+      );
+      if (createdFresh) {
+        navigateTo({ kind: 'room', roomCode: room.code }, 'push');
+      }
+      showToast(`Invited ${player.name} to Room ${room.code}!`);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : `Could not invite ${player.name}.`;
+      showToast(msg);
+      throw err instanceof Error ? err : new Error(msg);
     }
-    await backend.sendInvite(progress, room.code, room.gameId, player.id);
-    showToast(`Invited ${player.name} to Room ${room.code}!`);
   };
 
-  const handleAcceptInvite = async () => {
-    if (!incomingInvite) return;
-    const inv = incomingInvite;
-    const joined = await backend.joinRoom(inv.roomCode, progress);
-    setIncomingInvite(null);
-    backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
-    if (joined) {
+  const handleAcceptInvite = async (inviteArg?: RoomInvite) => {
+    const inv = inviteArg ?? incomingInvite;
+    if (!inv || inviteBusy) return;
+    setInviteBusy(true);
+    try {
+      const active = await backend.verifyActiveRoom(inv.roomCode);
+      if (!active) {
+        setIncomingInvite(null);
+        backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
+        sfx.error();
+        showToast('Room closed or no longer available');
+        return;
+      }
+      const joined = await backend.joinRoom(inv.roomCode, progress);
+      setIncomingInvite(null);
+      backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
+      if (!joined) {
+        sfx.error();
+        showToast('Room closed or no longer available');
+        return;
+      }
+      setActiveRival(null);
+      setActiveTrial(null);
       activeRoomRef.current = joined;
       setActiveRoom(joined);
       selectedGameRef.current = joined.gameId;
       setSelectedGame(joined.gameId);
-      navigateTo({ kind: 'room', roomCode: joined.code }, 'push');
+      if (joined.status === 'playing') {
+        syncBrowserUrl({ kind: 'room', roomCode: joined.code }, 'push');
+        setActiveLevel(joined.level);
+        setScreen('playing');
+      } else {
+        navigateTo({ kind: 'room', roomCode: joined.code }, 'push');
+      }
+    } catch (err) {
+      sfx.error();
+      showToast(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not join room right now.'
+      );
+    } finally {
+      setInviteBusy(false);
     }
+  };
+
+  const handleDeclineInvite = async (inviteArg?: RoomInvite) => {
+    const inv = inviteArg ?? incomingInvite;
+    if (!inv) return;
+    setIncomingInvite(null);
+    await backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
   };
 
   const handleWinLevel = useCallback(
@@ -1373,7 +1441,7 @@ function NinjaPlayAppShell() {
                 {screen === 'home' && (
                   <HomeHub
                     progress={progress}
-                    onlineCount={onlinePlayers.length}
+                    onlineCount={onlinePlayers.filter((p) => isPlayerLiveOnline(p)).length}
                     onNavigateTab={handleTabSelect}
                     onOpenOnline={() => {
                       setRanksInitialMode('online');
@@ -1412,7 +1480,7 @@ function NinjaPlayAppShell() {
                 {screen === 'games' && (
                   <GamesHub
                     progress={progress}
-                    onlineCount={onlinePlayers.length}
+                    onlineCount={onlinePlayers.filter((p) => isPlayerLiveOnline(p)).length}
                     selectedGame={selectedGame}
                     onSelectGame={setSelectedGame}
                     onBack={() => navigateTo({ kind: 'home' }, 'push')}
@@ -1631,44 +1699,13 @@ function NinjaPlayAppShell() {
                 />
               )}
 
-              {/* Live Room Invite Toast Banner (z-[105] above BottomNav & Sheets) */}
-              {incomingInvite && (
-                <div className="fixed top-3 left-1/2 -translate-x-1/2 w-[calc(100%-24px)] max-w-[406px] z-[105] hud-panel rounded-2xl p-2.5 flex items-center justify-between gap-2 border-lime-400/70 animate-pop-in">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-9 h-9 rounded-full border border-amber-300 overflow-hidden shrink-0">
-                      <AvatarSvg avatarId={incomingInvite.fromAvatar} />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-extrabold text-white truncate">
-                        {incomingInvite.fromName} invited you!
-                      </p>
-                      <p className="text-[10px] font-bold text-lime-300">
-                        Room {incomingInvite.roomCode} &bull; {incomingInvite.gameId.toUpperCase()}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={handleAcceptInvite}
-                      className="btn-gold-glow px-3 py-1 rounded-xl text-xs"
-                    >
-                      JOIN
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const inv = incomingInvite;
-                        setIncomingInvite(null);
-                        backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
-                      }}
-                      className="px-2 py-1 rounded-lg bg-slate-800 text-[10px] font-bold text-slate-300"
-                    >
-                      X
-                    </button>
-                  </div>
-                </div>
-              )}
+              {/* Live Global Room Invite Portal Toast (z-[98]) */}
+              <InviteToast
+                invite={incomingInvite}
+                busy={inviteBusy}
+                onJoin={handleAcceptInvite}
+                onDecline={handleDeclineInvite}
+              />
 
               {/* Floating Notification Toast */}
               {toast && (

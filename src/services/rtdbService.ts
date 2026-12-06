@@ -12,7 +12,9 @@ import {
 } from 'firebase/auth';
 import {
   get,
+  onDisconnect,
   onValue,
+  push,
   ref,
   remove,
   runTransaction,
@@ -21,8 +23,25 @@ import {
   update,
 } from 'firebase/database';
 import { auth, googleProvider, rtdb } from '../firebase/firebaseConfig';
-import { AuthGateStatus, AvatarId, PlayPassData, PlayerProgress } from '../types/game';
+import {
+  AuthGateStatus,
+  AvatarId,
+  GameId,
+  GameRoom,
+  HeroId,
+  PetId,
+  PlayPassData,
+  PlayerProgress,
+  RoomFormat,
+  RoomInvite,
+  RoomParticipant,
+  RoomTeamId,
+  StackStormMode,
+} from '../types/game';
 import { setLedgerBalance } from './gemLedger';
+import { getServerNow, presenceService, sanitizeForRtdb } from './presenceService';
+
+export { sanitizeForRtdb };
 import {
   ALL_HERO_IDS,
   ALL_PET_IDS,
@@ -339,7 +358,7 @@ export async function completeNicknameSetup(params: {
   const userPath = `users/${activeUser.uid}`;
   // 2. Targeted user profile document write
   try {
-    await set(ref(rtdb, userPath), initialUserDoc);
+    await set(ref(rtdb, userPath), sanitizeForRtdb(initialUserDoc));
   } catch (err) {
     console.error(`[RTDB Write Failed] ${userPath}:`, err);
     return {
@@ -373,7 +392,7 @@ export async function completeNicknameSetup(params: {
   const leaderboardPath = `leaderboard/${activeUser.uid}`;
   // 3. Targeted leaderboard entry write
   try {
-    await set(ref(rtdb, leaderboardPath), initialLeaderboardDoc);
+    await set(ref(rtdb, leaderboardPath), sanitizeForRtdb(initialLeaderboardDoc));
   } catch (err) {
     console.error(`[RTDB Write Failed] ${leaderboardPath}:`, err);
     return {
@@ -464,7 +483,7 @@ export async function saveUserProfileToRtdb(
     email: email ?? progress.email ?? activeUser.email ?? null,
     updatedAt: Date.now(),
   };
-  await set(ref(rtdb, `users/${uid}/profile`), payload);
+  await set(ref(rtdb, `users/${uid}/profile`), sanitizeForRtdb(payload));
 }
 
 export function subscribeUserProfileFromRtdb(
@@ -503,10 +522,7 @@ export async function setWishlistNotify(
 }
 
 export async function signOutUserSession(): Promise<void> {
-  const uid = auth.currentUser?.uid;
-  if (uid) {
-    await remove(ref(rtdb, `presence/${uid}`)).catch(() => {});
-  }
+  await presenceService.stopLifecycle().catch(() => {});
   await signOut(auth).catch(() => {});
   clearClientSessionStorage();
 }
@@ -725,5 +741,415 @@ export async function purchasePlayPassInRtdb(params: {
     return { ok: true, playPass: savedPass, gems: nextGems };
   } catch {
     return { ok: false, error: 'Connection interrupted while activating Play Pass.' };
+  }
+}
+
+export function formatRtdbOperationError(err: unknown, fallback: string): string {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null && 'message' in err
+      ? String((err as { message: unknown }).message)
+      : '';
+  if (/permission_denied|permission denied/i.test(msg)) {
+    return 'Firebase permission denied. Please verify your login session and try again.';
+  }
+  if (/sign in required|expired/i.test(msg)) {
+    return 'Please sign in first to continue.';
+  }
+  if (/network|offline|disconnected|timeout/i.test(msg)) {
+    return 'Network unavailable. Check your internet connection and retry.';
+  }
+  return msg ? msg : fallback;
+}
+
+const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateCleanRoomCode(): string {
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += ROOM_CODE_CHARS[Math.floor(Math.random() * ROOM_CODE_CHARS.length)];
+  }
+  return code;
+}
+
+export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const code = String(r.code ?? '').trim().toUpperCase();
+  if (!code) return null;
+
+  const rawPlayers = r.players;
+  const list: RoomParticipant[] = [];
+  if (Array.isArray(rawPlayers)) {
+    rawPlayers.forEach((p) => {
+      if (!p || typeof p !== 'object') return;
+      const item = p as Record<string, unknown>;
+      const id = String(item.uid ?? item.id ?? '');
+      if (!id) return;
+      const teamRaw = item.team;
+      const team: RoomTeamId | undefined =
+        teamRaw === 'gold' || teamRaw === 'emerald' ? teamRaw : undefined;
+      list.push({
+        id,
+        uid: id,
+        name: String(item.nickname ?? item.name ?? 'Ninja'),
+        nickname: String(item.nickname ?? item.name ?? 'Ninja'),
+        avatarId: (item.avatarId as AvatarId) ?? 'rabbit',
+        heroId: item.heroId as HeroId | undefined,
+        petId: item.petId as PetId | undefined,
+        level: Number(item.level ?? 1),
+        ready: Boolean(item.ready),
+        isHost: Boolean(item.isHost) || id === String(r.hostUid ?? r.hostId ?? ''),
+        isBot: Boolean(item.isBot),
+        team,
+        joinedAt: typeof item.joinedAt === 'number' ? item.joinedAt : undefined,
+      });
+    });
+  } else if (rawPlayers && typeof rawPlayers === 'object') {
+    Object.entries(rawPlayers as Record<string, unknown>).forEach(([uidKey, val]) => {
+      if (!val || typeof val !== 'object') return;
+      const item = val as Record<string, unknown>;
+      const id = String(item.uid ?? item.id ?? uidKey);
+      if (!id) return;
+      const teamRaw = item.team;
+      const team: RoomTeamId | undefined =
+        teamRaw === 'gold' || teamRaw === 'emerald' ? teamRaw : undefined;
+      list.push({
+        id,
+        uid: id,
+        name: String(item.nickname ?? item.name ?? 'Ninja'),
+        nickname: String(item.nickname ?? item.name ?? 'Ninja'),
+        avatarId: (item.avatarId as AvatarId) ?? 'rabbit',
+        heroId: item.heroId as HeroId | undefined,
+        petId: item.petId as PetId | undefined,
+        level: Number(item.level ?? 1),
+        ready: Boolean(item.ready),
+        isHost: Boolean(item.isHost) || id === String(r.hostUid ?? r.hostId ?? ''),
+        isBot: Boolean(item.isBot),
+        team,
+        joinedAt: typeof item.joinedAt === 'number' ? item.joinedAt : undefined,
+      });
+    });
+    list.sort((a, b) => {
+      if (a.isHost && !b.isHost) return -1;
+      if (!a.isHost && b.isHost) return 1;
+      return (a.joinedAt ?? 0) - (b.joinedAt ?? 0);
+    });
+  }
+
+  const hostId = String(r.hostUid ?? r.hostId ?? list[0]?.id ?? '');
+  const modeRaw = r.mode === 'team' ? 'team' : 'ffa';
+  const roomFormat: RoomFormat =
+    r.roomFormat === 'team_2v2' || modeRaw === 'team' ? 'team_2v2' : 'ffa';
+
+  const normalized: GameRoom = {
+    code,
+    hostId,
+    hostUid: hostId,
+    gameId: (r.gameId as GameId) ?? 'bingo25',
+    ...(typeof r.gameMode === 'string' ? { gameMode: r.gameMode as StackStormMode } : {}),
+    roomFormat,
+    mode: roomFormat === 'team_2v2' ? 'team' : 'ffa',
+    level: Number(r.level ?? 1),
+    status: (r.status as GameRoom['status']) ?? 'waiting',
+    players: list,
+    ...(r.matchState ? { matchState: r.matchState as GameRoom['matchState'] } : {}),
+    ...(r.stackStormMatch ? { stackStormMatch: r.stackStormMatch as GameRoom['stackStormMatch'] } : {}),
+    ...(r.glowTrailsMatch ? { glowTrailsMatch: r.glowTrailsMatch as GameRoom['glowTrailsMatch'] } : {}),
+    ...(r.monsoonLaneMatch ? { monsoonLaneMatch: r.monsoonLaneMatch as GameRoom['monsoonLaneMatch'] } : {}),
+    ...(r.marbleRushMatch ? { marbleRushMatch: r.marbleRushMatch as GameRoom['marbleRushMatch'] } : {}),
+    ...(typeof r.createdAt === 'number' ? { createdAt: r.createdAt } : {}),
+    updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : Date.now(),
+  };
+  return normalized;
+}
+
+export function toRtdbRoomPayload(room: GameRoom): Record<string, unknown> {
+  const isTeam = room.roomFormat === 'team_2v2' || room.mode === 'team';
+  const mode: 'ffa' | 'team' = isTeam ? 'team' : 'ffa';
+  const playersMap: Record<string, unknown> = {};
+
+  room.players.forEach((p) => {
+    const uid = p.uid || p.id;
+    if (!uid) return;
+    playersMap[uid] = {
+      uid,
+      id: uid,
+      nickname: p.nickname ?? p.name,
+      name: p.name,
+      avatarId: p.avatarId,
+      ...(p.heroId ? { heroId: p.heroId } : {}),
+      ...(p.petId ? { petId: p.petId } : {}),
+      level: Number(p.level ?? 1),
+      ready: Boolean(p.ready),
+      isHost: uid === room.hostId,
+      team: isTeam ? p.team ?? 'gold' : 'none',
+      joinedAt: p.joinedAt ?? serverTimestamp(),
+    };
+  });
+
+  return sanitizeForRtdb({
+    code: room.code,
+    gameId: room.gameId,
+    mode,
+    roomFormat: isTeam ? 'team_2v2' : 'ffa',
+    ...(room.gameId === 'stackstorm' && room.gameMode ? { gameMode: room.gameMode } : {}),
+    hostUid: room.hostId,
+    hostId: room.hostId,
+    status: room.status,
+    level: Math.max(1, Number(room.level || 1)),
+    players: playersMap,
+    ...(room.matchState ? { matchState: room.matchState } : {}),
+    ...(room.stackStormMatch ? { stackStormMatch: room.stackStormMatch } : {}),
+    ...(room.glowTrailsMatch ? { glowTrailsMatch: room.glowTrailsMatch } : {}),
+    ...(room.monsoonLaneMatch ? { monsoonLaneMatch: room.monsoonLaneMatch } : {}),
+    ...(room.marbleRushMatch ? { marbleRushMatch: room.marbleRushMatch } : {}),
+    createdAt: room.createdAt ?? serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function createRoomInRtdb(params: {
+  progress: PlayerProgress;
+  gameId: GameId;
+  level?: number;
+  gameMode?: StackStormMode;
+  roomFormat?: RoomFormat;
+}): Promise<GameRoom> {
+  const { progress, gameId, level = 1, gameMode, roomFormat = 'ffa' } = params;
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    throw new Error('Sign in required to create a room.');
+  }
+
+  try {
+    await user.getIdToken();
+
+    let roomCode = generateCleanRoomCode();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const existing = await get(ref(rtdb, `rooms/${roomCode}`));
+      if (!existing.exists()) break;
+      roomCode = generateCleanRoomCode();
+    }
+
+    const mode: 'ffa' | 'team' = roomFormat === 'team_2v2' ? 'team' : 'ffa';
+    const hostPlayer: RoomParticipant = {
+      id: user.uid,
+      uid: user.uid,
+      name: progress.playerName,
+      nickname: progress.playerName,
+      avatarId: progress.avatarId,
+      heroId: progress.equippedHero,
+      petId: progress.equippedPet,
+      level: Math.max(1, Number(progress.level || 1)),
+      ready: true,
+      isHost: true,
+      team: mode === 'team' ? 'gold' : undefined,
+      joinedAt: Date.now(),
+    };
+
+    const resolvedGameMode =
+      gameId === 'stackstorm'
+        ? gameMode ?? (mode === 'team' ? 'coop' : 'versus')
+        : undefined;
+
+    const room: GameRoom = {
+      code: roomCode,
+      hostId: user.uid,
+      hostUid: user.uid,
+      gameId,
+      ...(resolvedGameMode ? { gameMode: resolvedGameMode } : {}),
+      roomFormat,
+      mode,
+      level: Math.max(1, Number(level || 1)),
+      status: 'waiting',
+      players: [hostPlayer],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const rtdbPayload = toRtdbRoomPayload(room);
+    await set(ref(rtdb, `rooms/${roomCode}`), rtdbPayload);
+    await onDisconnect(ref(rtdb, `rooms/${roomCode}/players/${user.uid}`)).remove().catch(() => {});
+
+    return room;
+  } catch (err) {
+    console.error('[RoomCreate]', err);
+    throw new Error(
+      formatRtdbOperationError(err, 'Could not create room right now. Please try again.')
+    );
+  }
+}
+
+export async function joinRoomInRtdb(params: {
+  codeRaw: string;
+  progress: PlayerProgress;
+}): Promise<GameRoom | null> {
+  const upper = params.codeRaw.trim().toUpperCase();
+  if (!upper) return null;
+
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    throw new Error('Sign in required to join a room.');
+  }
+
+  try {
+    await user.getIdToken();
+    const roomRef = ref(rtdb, `rooms/${upper}`);
+    const snap = await get(roomRef);
+    if (!snap.exists()) return null;
+
+    const room = normalizeRoomFromRtdb(snap.val());
+    if (!room || room.status === 'finished') return null;
+
+    const existingPlayer = room.players.find((p) => p.id === user.uid);
+    const isTeam = room.roomFormat === 'team_2v2' || room.mode === 'team';
+    const goldCount = room.players.filter((p) => p.team === 'gold').length;
+    const emeraldCount = room.players.filter((p) => p.team === 'emerald').length;
+    const assignedTeam: RoomTeamId | undefined = isTeam
+      ? existingPlayer?.team ?? (goldCount <= emeraldCount ? 'gold' : 'emerald')
+      : undefined;
+
+    const playerPayload = sanitizeForRtdb({
+      uid: user.uid,
+      id: user.uid,
+      nickname: params.progress.playerName,
+      name: params.progress.playerName,
+      avatarId: params.progress.avatarId,
+      heroId: params.progress.equippedHero,
+      petId: params.progress.equippedPet,
+      level: Math.max(1, Number(params.progress.level || 1)),
+      ready: existingPlayer?.ready ?? false,
+      isHost: existingPlayer?.isHost ?? room.hostId === user.uid,
+      team: isTeam ? assignedTeam ?? 'gold' : 'none',
+      joinedAt: existingPlayer?.joinedAt ?? serverTimestamp(),
+    });
+
+    const playerRef = ref(rtdb, `rooms/${upper}/players/${user.uid}`);
+    await set(playerRef, playerPayload);
+    await onDisconnect(playerRef).remove().catch(() => {});
+    await update(roomRef, sanitizeForRtdb({ updatedAt: serverTimestamp() })).catch(() => {});
+
+    const updatedPlayers = existingPlayer
+      ? room.players.map((p) =>
+          p.id === user.uid
+            ? {
+                ...p,
+                name: params.progress.playerName,
+                nickname: params.progress.playerName,
+                avatarId: params.progress.avatarId,
+                heroId: params.progress.equippedHero,
+                petId: params.progress.equippedPet,
+                team: assignedTeam,
+              }
+            : p
+        )
+      : [
+          ...room.players,
+          {
+            id: user.uid,
+            uid: user.uid,
+            name: params.progress.playerName,
+            nickname: params.progress.playerName,
+            avatarId: params.progress.avatarId,
+            heroId: params.progress.equippedHero,
+            petId: params.progress.equippedPet,
+            level: Math.max(1, Number(params.progress.level || 1)),
+            ready: false,
+            isHost: room.hostId === user.uid,
+            team: assignedTeam,
+            joinedAt: Date.now(),
+          },
+        ];
+
+    return {
+      ...room,
+      players: updatedPlayers,
+      updatedAt: Date.now(),
+    };
+  } catch (err) {
+    console.error('[RoomJoin]', err);
+    throw new Error(
+      formatRtdbOperationError(err, 'Unable to join room right now. Please retry.')
+    );
+  }
+}
+
+export async function verifyActiveRoomInRtdb(roomCode: string): Promise<GameRoom | null> {
+  const upper = roomCode.trim().toUpperCase();
+  if (!upper) return null;
+  try {
+    const snap = await get(ref(rtdb, `rooms/${upper}`));
+    if (!snap.exists()) return null;
+    const room = normalizeRoomFromRtdb(snap.val());
+    if (!room || room.status === 'finished') return null;
+    return room;
+  } catch {
+    return null;
+  }
+}
+
+export async function sendInviteInRtdb(params: {
+  from: PlayerProgress;
+  roomCode: string;
+  gameId: GameId;
+  gameTitle: string;
+  mode: 'ffa' | 'team';
+  toUid: string;
+}): Promise<RoomInvite> {
+  const { from, roomCode, gameId, gameTitle, mode, toUid } = params;
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) {
+    throw new Error('Sign in required to send invites.');
+  }
+  if (!toUid || toUid === user.uid) {
+    throw new Error('Cannot invite yourself.');
+  }
+
+  try {
+    await user.getIdToken();
+    const invListRef = ref(rtdb, `invites/${toUid}`);
+    const newInvRef = push(invListRef);
+    const inviteId = newInvRef.key || `inv_${Date.now()}`;
+    const nowServer = getServerNow();
+    const expiresAt = nowServer + 2 * 60 * 1000;
+
+    const payload = sanitizeForRtdb({
+      id: inviteId,
+      roomCode: roomCode.trim().toUpperCase(),
+      gameId,
+      gameTitle,
+      mode,
+      fromUid: user.uid,
+      fromName: from.playerName,
+      fromNickname: from.playerName,
+      fromAvatar: from.avatarId,
+      fromHeroId: from.equippedHero,
+      createdAt: serverTimestamp(),
+      expiresAt,
+    });
+
+    await set(newInvRef, payload);
+
+    return {
+      id: inviteId,
+      roomCode: roomCode.trim().toUpperCase(),
+      gameId,
+      gameTitle,
+      mode,
+      fromUid: user.uid,
+      fromName: from.playerName,
+      fromNickname: from.playerName,
+      fromAvatar: from.avatarId,
+      fromHeroId: from.equippedHero,
+      createdAt: nowServer,
+      expiresAt,
+    };
+  } catch (err) {
+    console.error('[InviteSend]', err);
+    throw new Error(
+      formatRtdbOperationError(err, 'Unable to send invite right now. Please retry.')
+    );
   }
 }
