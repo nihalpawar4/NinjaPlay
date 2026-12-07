@@ -656,15 +656,24 @@ export interface PlayerProgress {
 
 export interface OnlinePlayer {
   id: string;
+  uid?: string;
   name: string;
+  nickname?: string;
   avatarId: AvatarId;
+  heroId?: HeroId;
+  petId?: PetId;
+  equippedHero?: HeroId;
+  equippedPet?: PetId;
   level: number;
   wins: number;
+  totalWins?: number;
+  gamesPlayed?: number;
   gems: number;
   status: 'Home Hub' | 'In Lobby' | 'Bingo 25' | 'Stack Storm' | 'Glow Trails' | 'Monsoon Lane' | 'Marble Rush' | 'World Map' | 'Rewards';
   favoriteGame: GameId;
   isSelf?: boolean;
   lastSeen: number;
+  updatedAt?: number;
   stackStormWins?: number;
   stackStormBestHeightM?: number;
   glowTrailsWins?: number;
@@ -678,11 +687,11 @@ export interface OnlinePlayer {
   email?: string | null;
   authProvider?: 'email' | 'google' | string;
   wishlist?: Record<string, boolean>;
+  hasPlayPass?: boolean;
   hasActivePass?: boolean;
   playPassType?: PlayPassType;
   online?: boolean;
   lastActiveAt?: number;
-  equippedHero?: HeroId;
 }
 
 export interface RoomParticipant {
@@ -776,7 +785,9 @@ export interface GameRoom {
   roomFormat?: RoomFormat;
   mode?: 'ffa' | 'team';
   level: number;
-  status: 'waiting' | 'playing' | 'finished' | 'abandoned';
+  status: 'waiting' | 'starting' | 'playing' | 'finished' | 'abandoned';
+  countdownStartedAt?: number | null;
+  launchAt?: number | null;
   players: RoomParticipant[];
   rematch?: RoomRematchState | null;
   matchRound?: number;

@@ -54,6 +54,8 @@ import { getServerNow, presenceService, sanitizeForRtdb } from './presenceServic
 
 export { sanitizeForRtdb };
 import {
+  hasGoldPassCrest,
+  isPlayPassActive,
   ALL_HERO_IDS,
   ALL_PET_IDS,
   ALL_THEME_IDS,
@@ -379,13 +381,20 @@ export async function completeNicknameSetup(params: {
   }
 
   const initialLeaderboardDoc = {
+    uid: activeUser.uid,
     id: activeUser.uid,
+    nickname: cleanName,
     name: cleanName,
+    heroId: starterProgress.equippedHero,
+    equippedHero: starterProgress.equippedHero,
+    petId: starterProgress.equippedPet ?? avatarId,
     avatarId,
     level: nextProgress.level,
     wins: nextProgress.wins,
     totalWins: nextProgress.wins,
+    gamesPlayed: nextProgress.totalMatches ?? 0,
     gems: nextProgress.gems,
+    hasPlayPass: true,
     hasActivePass: true,
     playPassType: 'welcome_trial',
     favoriteGame: 'bingo25',
@@ -397,7 +406,8 @@ export async function completeNicknameSetup(params: {
     monsoonLaneBestKites: 0,
     marbleRushWins: 0,
     marbleRushBestTimeSec: 0,
-    updatedAt: Date.now(),
+    updatedAt: serverTimestamp(),
+    lastSeen: serverTimestamp(),
   };
 
   const leaderboardPath = `leaderboard/${activeUser.uid}`;
@@ -495,6 +505,75 @@ export async function saveUserProfileToRtdb(
     updatedAt: Date.now(),
   };
   await set(ref(rtdb, `users/${uid}/profile`), sanitizeForRtdb(payload));
+}
+
+export async function syncLeaderboardEntry(
+  uid: string,
+  profileOrProgress: Partial<PlayerProgress> & {
+    nickname?: string;
+    name?: string;
+    wins?: number;
+    totalWins?: number;
+    gamesPlayed?: number;
+    heroId?: HeroId;
+    petId?: PetId;
+  }
+): Promise<void> {
+  const activeUser = auth.currentUser;
+  if (!uid || !activeUser || activeUser.isAnonymous || activeUser.uid !== uid) return;
+
+  const cleanName =
+    String(profileOrProgress.playerName || profileOrProgress.nickname || profileOrProgress.name || 'Ninja').trim() ||
+    'Ninja';
+  const wins = Math.max(0, Number(profileOrProgress.wins ?? profileOrProgress.totalWins ?? 0) || 0);
+  const gamesPlayed = Math.max(
+    0,
+    Number(profileOrProgress.gamesPlayed ?? profileOrProgress.totalMatches ?? wins) || 0
+  );
+  const gems = Math.max(0, Number(profileOrProgress.gems ?? 0) || 0);
+  const level = Math.max(1, Number(profileOrProgress.level ?? 1) || 1);
+  const heroId: HeroId = profileOrProgress.equippedHero ?? profileOrProgress.heroId ?? 'kaze';
+  const avatarId: AvatarId = profileOrProgress.avatarId ?? 'rabbit';
+  const petId: PetId = profileOrProgress.equippedPet ?? profileOrProgress.petId ?? 'rabbit';
+  const passData = profileOrProgress.playPass;
+  const passActive = isPlayPassActive(passData);
+  const hasPass = hasGoldPassCrest(passData);
+
+  const payload = sanitizeForRtdb({
+    uid,
+    id: uid,
+    nickname: cleanName,
+    name: cleanName,
+    heroId,
+    equippedHero: heroId,
+    petId,
+    avatarId,
+    level,
+    wins,
+    totalWins: wins,
+    gamesPlayed,
+    gems,
+    hasPlayPass: hasPass,
+    hasActivePass: hasPass,
+    playPassType: passActive ? passData?.type ?? 'none' : 'none',
+    favoriteGame: 'bingo25',
+    stackStormWins: Math.max(0, Number(profileOrProgress.stackStormWins ?? 0) || 0),
+    stackStormBestHeightM: Math.max(0, Number(profileOrProgress.stackStormBestHeightM ?? 0) || 0),
+    glowTrailsWins: Math.max(0, Number(profileOrProgress.glowTrailsWins ?? 0) || 0),
+    glowTrailsBestPct: Math.max(0, Number(profileOrProgress.glowTrailsBestPct ?? 0) || 0),
+    monsoonLaneWins: Math.max(0, Number(profileOrProgress.monsoonLaneWins ?? 0) || 0),
+    monsoonLaneBestKites: Math.max(0, Number(profileOrProgress.monsoonLaneBestKites ?? 0) || 0),
+    marbleRushWins: Math.max(0, Number(profileOrProgress.marbleRushWins ?? 0) || 0),
+    marbleRushBestTimeSec: Math.max(0, Number(profileOrProgress.marbleRushBestTimeSec ?? 0) || 0),
+    updatedAt: serverTimestamp(),
+    lastSeen: serverTimestamp(),
+  });
+
+  try {
+    await update(ref(rtdb, `leaderboard/${uid}`), payload);
+  } catch (err) {
+    console.error(`[RTDB LeaderboardSync] leaderboard/${uid}:`, err);
+  }
 }
 
 export function subscribeUserProfileFromRtdb(
@@ -879,6 +958,8 @@ export function normalizeRoomFromRtdb(raw: unknown): GameRoom | null {
     mode: roomFormat === 'team_2v2' ? 'team' : 'ffa',
     level: Number(r.level ?? 1),
     status: (r.status as GameRoom['status']) ?? 'waiting',
+    ...(typeof r.countdownStartedAt === 'number' ? { countdownStartedAt: r.countdownStartedAt } : {}),
+    ...(typeof r.launchAt === 'number' ? { launchAt: r.launchAt } : {}),
     players: list,
     rematch: normalizedRematch,
     matchRound: Math.max(1, Number(r.matchRound ?? 1) || 1),
@@ -930,6 +1011,8 @@ export function toRtdbRoomPayload(room: GameRoom): Record<string, unknown> {
     hostUid: room.hostId,
     hostId: room.hostId,
     status: room.status,
+    countdownStartedAt: room.status === 'starting' ? room.countdownStartedAt ?? serverTimestamp() : null,
+    launchAt: room.status === 'starting' && typeof room.launchAt === 'number' ? room.launchAt : null,
     level: Math.max(1, Number(room.level || 1)),
     players: playersMap,
     rematch: room.rematch ? sanitizeForRtdb(room.rematch) : null,
@@ -1025,7 +1108,9 @@ export async function joinRoomInRtdb(params: {
   progress: PlayerProgress;
 }): Promise<GameRoom | null> {
   const upper = params.codeRaw.trim().toUpperCase();
-  if (!upper) return null;
+  if (!upper || upper.length < 4) {
+    throw new Error('Enter a valid 6-character room code.');
+  }
 
   const user = auth.currentUser;
   if (!user || user.isAnonymous) {
@@ -1036,15 +1121,23 @@ export async function joinRoomInRtdb(params: {
     await user.getIdToken();
     const roomRef = ref(rtdb, `rooms/${upper}`);
     const snap = await get(roomRef);
-    if (!snap.exists()) return null;
+    if (!snap.exists()) {
+      throw new Error('Room not found or already ended.');
+    }
 
     const room = normalizeRoomFromRtdb(snap.val());
-    if (!room || room.status === 'finished' || room.status === 'abandoned') return null;
+    if (!room || room.status === 'finished' || room.status === 'abandoned') {
+      throw new Error('Room not found or already ended.');
+    }
 
-    const existingPlayer = room.players.find((p) => p.id === user.uid);
+    const existingPlayer = room.players.find((p) => p.id === user.uid || p.uid === user.uid);
+    if (room.status === 'playing' && !existingPlayer) {
+      throw new Error('Match already in progress! Ask the host for a new room.');
+    }
+
     const isTeam = room.roomFormat === 'team_2v2' || room.mode === 'team';
-    const goldCount = room.players.filter((p) => p.team === 'gold').length;
-    const emeraldCount = room.players.filter((p) => p.team === 'emerald').length;
+    const goldCount = room.players.filter((p) => p.team === 'gold' && p.id !== user.uid).length;
+    const emeraldCount = room.players.filter((p) => p.team === 'emerald' && p.id !== user.uid).length;
     const assignedTeam: RoomTeamId | undefined = isTeam
       ? existingPlayer?.team ?? (goldCount <= emeraldCount ? 'gold' : 'emerald')
       : undefined;
@@ -1086,6 +1179,15 @@ export async function joinRoomInRtdb(params: {
       await onDisconnect(playerRef).remove().catch(() => {});
     }
     await update(roomRef, sanitizeForRtdb({ updatedAt: serverTimestamp() })).catch(() => {});
+
+    // Read fresh room snapshot so all joined players are reflected accurately
+    const refreshedSnap = await get(roomRef).catch(() => null);
+    if (refreshedSnap && refreshedSnap.exists()) {
+      const refreshedRoom = normalizeRoomFromRtdb(refreshedSnap.val());
+      if (refreshedRoom) {
+        return refreshedRoom;
+      }
+    }
 
     const updatedPlayers = existingPlayer
       ? room.players.map((p) =>
@@ -1527,7 +1629,7 @@ export async function sendInviteInRtdb(params: {
     const newInvRef = push(invListRef);
     const inviteId = newInvRef.key || `inv_${Date.now()}`;
     const nowServer = getServerNow();
-    const expiresAt = nowServer + 2 * 60 * 1000;
+    const expiresAt = nowServer + 180_000;
 
     const payload = sanitizeForRtdb({
       id: inviteId,

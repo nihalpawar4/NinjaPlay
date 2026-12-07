@@ -14,7 +14,7 @@ import { BackRoundButton, GemsPill } from '../components/HudChrome';
 import { HelpGuideButton, HowToPlayModal } from '../components/HowToPlayModal';
 import { GAMES_CATALOG } from '../games/registry';
 import { backend } from '../services/backend';
-import { isPlayerLiveOnline } from '../services/presenceService';
+import { getServerNow, isPlayerLiveOnline } from '../services/presenceService';
 import { asArray } from '../utils/rtdbSafe';
 import { getPlayerIdentity, sortRoomPlayersDeterministically } from '../utils/playerIdentity';
 import { sfx } from '../utils/sfx';
@@ -43,8 +43,12 @@ export const RoomLobby: React.FC<{
   const [copied, setCopied] = useState(false);
   const [inviteStatus, setInviteStatus] = useState<Record<string, 'sending' | 'invited'>>({});
   const [roomBusy, setRoomBusy] = useState<'create' | 'join' | 'start' | null>(null);
+  const [countdownSec, setCountdownSec] = useState<number>(0);
+  const [countdownProgressPct, setCountdownProgressPct] = useState<number>(0);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const inviteTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const countdownAnchorRef = useRef<{ key: string; launchAt: number } | null>(null);
+  const finalizedLaunchKeyRef = useRef<string | null>(null);
   const onLaunchRef = useRef(onLaunchMatch);
   onLaunchRef.current = onLaunchMatch;
   const onRoomActiveRef = useRef(onRoomActive);
@@ -52,7 +56,17 @@ export const RoomLobby: React.FC<{
 
   useEffect(() => {
     if (initialRoom && initialRoom.code !== room?.code) {
+      countdownAnchorRef.current = null;
+      finalizedLaunchKeyRef.current = null;
+      setCountdownSec(0);
+      setCountdownProgressPct(0);
       setRoom(initialRoom);
+    } else if (!initialRoom && room) {
+      countdownAnchorRef.current = null;
+      finalizedLaunchKeyRef.current = null;
+      setCountdownSec(0);
+      setCountdownProgressPct(0);
+      setRoom(null);
     }
   }, [initialRoom, room?.code]);
 
@@ -71,11 +85,16 @@ export const RoomLobby: React.FC<{
 
   useEffect(() => {
     if (!room?.code) return;
-    if (room.status === 'waiting') {
+    if (room.status === 'waiting' || room.status === 'starting') {
       void backend.armLobbyDisconnect(room.code, progress.playerId);
     }
-    const unsub = backend.subscribeRoom(room.code, (updated) => {
-      if (!updated) return;
+  }, [progress.playerId, room?.code, room?.status]);
+
+  useEffect(() => {
+    if (!room?.code) return;
+    const expectedCode = room.code.toUpperCase();
+    const unsub = backend.subscribeRoom(expectedCode, (updated) => {
+      if (!updated || updated.code.toUpperCase() !== expectedCode) return;
       setRoom(updated);
       if (
         updated.status === 'playing' &&
@@ -89,13 +108,82 @@ export const RoomLobby: React.FC<{
       }
     });
     return unsub;
-  }, [progress.playerId, room?.code, room?.status]);
+  }, [progress.playerId, room?.code]);
+
+  // Synced 3-second countdown overlay & host atomic finalization
+  useEffect(() => {
+    if (!room?.code || room.status !== 'starting') {
+      countdownAnchorRef.current = null;
+      finalizedLaunchKeyRef.current = null;
+      setCountdownSec(0);
+      setCountdownProgressPct(0);
+      return;
+    }
+
+    const roundKey = `${room.code}_${room.matchRound ?? 1}`;
+    const hasServerLaunch = typeof room.launchAt === 'number' && room.launchAt > 0;
+    if (hasServerLaunch && room.launchAt) {
+      countdownAnchorRef.current = { key: roundKey, launchAt: room.launchAt };
+    } else if (!countdownAnchorRef.current || countdownAnchorRef.current.key !== roundKey) {
+      countdownAnchorRef.current = { key: roundKey, launchAt: getServerNow() + 3000 };
+    }
+
+    const targetLaunchAt = countdownAnchorRef.current.launchAt;
+    const isHostPlayer = room.hostId === progress.playerId;
+
+    const tick = () => {
+      const remainingMs = Math.max(0, targetLaunchAt - getServerNow());
+      const sec = remainingMs > 0 ? Math.min(3, Math.max(1, Math.ceil(remainingMs / 1000))) : 0;
+      const elapsedPct = Math.min(100, Math.max(0, ((3000 - remainingMs) / 3000) * 100));
+      setCountdownSec(sec);
+      setCountdownProgressPct(elapsedPct);
+
+      if (remainingMs <= 0 && isHostPlayer && finalizedLaunchKeyRef.current !== roundKey) {
+        finalizedLaunchKeyRef.current = roundKey;
+        setRoomBusy('start');
+        void backend
+          .finalizeCountdownStart(room.code)
+          .then((started) => {
+            if (started) {
+              sfx.win();
+              onLaunchRef.current(started);
+            }
+          })
+          .catch((err) => {
+            finalizedLaunchKeyRef.current = null;
+            sfx.error();
+            onNotify(
+              err instanceof Error && err.message
+                ? err.message
+                : 'Could not start match right now. Please try again.'
+            );
+          })
+          .finally(() => {
+            setRoomBusy(null);
+          });
+      }
+    };
+
+    tick();
+    const timerId = window.setInterval(tick, 100);
+    return () => {
+      window.clearInterval(timerId);
+    };
+  }, [room?.code, room?.status, room?.launchAt, room?.matchRound, room?.hostId, progress.playerId, onNotify]);
 
   const handleCreate = async () => {
     if (roomBusy) return;
+    const prevCode = room?.code;
+    setRoom(null);
+    countdownAnchorRef.current = null;
+    finalizedLaunchKeyRef.current = null;
     setRoomBusy('create');
     sfx.click();
     try {
+      if (prevCode) {
+        backend.clearCachedRoom(prevCode);
+        void backend.leaveRoom(prevCode, progress.playerId);
+      }
       const created = await backend.createRoom(
         progress,
         defaultGameId,
@@ -123,12 +211,20 @@ export const RoomLobby: React.FC<{
       onNotify('Enter a valid 6-character room code');
       return;
     }
+    const prevCode = room?.code;
+    setRoom(null);
+    countdownAnchorRef.current = null;
+    finalizedLaunchKeyRef.current = null;
     setRoomBusy('join');
     try {
+      if (prevCode && prevCode !== code) {
+        void backend.leaveRoom(prevCode, progress.playerId);
+      }
+      backend.clearCachedRoom(code);
       const joined = await backend.joinRoom(code, progress);
       if (!joined) {
         sfx.error();
-        onNotify(`Room ${code} not found`);
+        onNotify('Room not found or already ended.');
         return;
       }
       sfx.reward();
@@ -233,22 +329,22 @@ export const RoomLobby: React.FC<{
   };
 
   const handleStart = async () => {
-    if (!room || roomBusy === 'start') return;
-    const roomPlayers = asArray(room.players);
-    if (roomPlayers.length < 2) {
+    if (!room || !isHost || roomBusy === 'start' || room.status === 'starting') return;
+    const connectedPlayers = asArray(room.players).filter((p) => p.connected !== false);
+    if (connectedPlayers.length < 2) {
       onNotify(`Share code ${room.code} so at least 2 players are in the lobby!`);
       return;
     }
     setRoomBusy('start');
     try {
-      const started = await backend.startRoomMatch(room.code);
-      if (!started) {
+      const countdownRoom = await backend.beginRoomCountdown(room.code);
+      if (!countdownRoom) {
         sfx.error();
-        onNotify('Could not start match right now. Please try again.');
+        onNotify('Could not start countdown right now. Please try again.');
         return;
       }
-      sfx.win();
-      onLaunchMatch(started);
+      sfx.click();
+      setRoom(countdownRoom);
     } catch (err) {
       sfx.error();
       onNotify(
@@ -262,6 +358,7 @@ export const RoomLobby: React.FC<{
   };
 
   const isHost = room?.hostId === progress.playerId;
+  const connectedLobbyCount = asArray(room?.players).filter((p) => p.connected !== false).length;
   const readyCount = asArray(room?.players).filter((p) => p.ready).length;
 
   return (
@@ -354,7 +451,7 @@ export const RoomLobby: React.FC<{
                   <button
                     key={g.id}
                     type="button"
-                    disabled={!isHost}
+                    disabled={!isHost || room.status === 'starting'}
                     onClick={() => handleSelectGame(g.id)}
                     className={`px-3 py-1.5 rounded-xl font-display font-extrabold text-xs tracking-wider whitespace-nowrap transition ${
                       active
@@ -383,7 +480,7 @@ export const RoomLobby: React.FC<{
                     <button
                       key={fmt.id}
                       type="button"
-                      disabled={!isHost}
+                      disabled={!isHost || room.status === 'starting'}
                       onClick={() => handleToggleRoomFormat(fmt.id)}
                       className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider transition ${
                         active
@@ -414,7 +511,7 @@ export const RoomLobby: React.FC<{
                       <button
                         key={m.id}
                         type="button"
-                        disabled={!isHost}
+                        disabled={!isHost || room.status === 'starting'}
                         onClick={() => handleSelectStackMode(m.id)}
                         className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider transition ${
                           active
@@ -533,7 +630,7 @@ export const RoomLobby: React.FC<{
                   isPlayerLiveOnline(op) &&
                   !op.isSelf &&
                   op.id !== progress.playerId &&
-                  !room.players.some((rp) => rp.id === op.id)
+                  !asArray(room.players).some((rp) => rp.id === op.id)
               ) && (
               <div className="pt-2 border-t border-white/10 space-y-1.5">
                 <p className="text-[10px] font-extrabold tracking-widest text-[#DAB36C] uppercase">
@@ -546,7 +643,7 @@ export const RoomLobby: React.FC<{
                         isPlayerLiveOnline(op) &&
                         !op.isSelf &&
                         op.id !== progress.playerId &&
-                        !room.players.some((rp) => rp.id === op.id)
+                        !asArray(room.players).some((rp) => rp.id === op.id)
                     )
                     .slice(0, 6)
                     .map((op) => {
@@ -584,11 +681,43 @@ export const RoomLobby: React.FC<{
               </div>
             )}
 
-            {room.players.length < 2 && (
+            {asArray(room.players).length < 2 && (
               <div className="w-full py-2.5 px-3 rounded-xl border border-dashed border-amber-300/35 bg-slate-950/55 text-center text-xs font-semibold text-amber-100/85">
                 Waiting for another player to join Room {room.code}...
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Synced 3-Second Match Launch Overlay */}
+      {room && room.status === 'starting' && (
+        <div
+          role="status"
+          aria-live="assertive"
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-[#070A11]/88 backdrop-blur-md p-6"
+        >
+          <div className="w-full max-w-[340px] rounded-3xl bg-[#101521] border border-[#DAB36C]/65 p-6 text-center shadow-[0_22px_50px_rgba(0,0,0,0.85),inset_0_1px_0_rgba(255,255,255,0.08)] space-y-4">
+            <p className="text-[11px] font-extrabold tracking-[0.26em] text-[#DAB36C] uppercase">
+              MATCH LOCKED &bull; ROOM {room.code}
+            </p>
+            <h2 className="font-display font-black text-2xl tracking-wider text-white uppercase">
+              STARTING IN
+            </h2>
+            <div className="mx-auto w-24 h-24 rounded-full bg-gradient-to-b from-[#2A2010] to-[#120D06] border-2 border-[#DAB36C] flex items-center justify-center shadow-[inset_0_2px_10px_rgba(0,0,0,0.7)]">
+              <span className="font-display font-black text-5xl text-embossed-gold tabular-nums leading-none">
+                {countdownSec || 1}
+              </span>
+            </div>
+            <div className="w-full h-2 rounded-full bg-[#090C14] border border-[#DAB36C]/25 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-[#C6933E] via-[#FDE68A] to-[#DAB36C] transition-[width] duration-100"
+                style={{ width: `${Math.max(8, countdownProgressPct)}%` }}
+              />
+            </div>
+            <p className="text-xs font-bold text-slate-300">
+              Syncing {connectedLobbyCount} Ninjas into Arena...
+            </p>
           </div>
         </div>
       )}
@@ -598,19 +727,38 @@ export const RoomLobby: React.FC<{
         <div className="relative z-20 grid grid-cols-2 gap-2.5">
           <button
             type="button"
+            disabled={room.status === 'starting'}
             onClick={handleToggleReady}
-            className="btn-emerald-glow py-3 rounded-2xl text-lg"
+            className="btn-emerald-glow py-3 rounded-2xl text-lg disabled:opacity-60"
           >
-            {room.players.find((p) => p.id === progress.playerId)?.ready ? 'UNREADY' : 'READY UP'}
+            {asArray(room.players).find((p) => p.id === progress.playerId)?.ready ? 'UNREADY' : 'READY UP'}
           </button>
-          <button
-            type="button"
-            disabled={!isHost || roomBusy === 'start'}
-            onClick={handleStart}
-            className="btn-gold-glow py-3 rounded-2xl text-lg disabled:opacity-65"
-          >
-            {roomBusy === 'start' ? 'STARTING...' : isHost ? 'START MATCH' : 'HOST STARTING'}
-          </button>
+          {isHost ? (
+            <button
+              type="button"
+              disabled={connectedLobbyCount < 2 || roomBusy === 'start' || room.status === 'starting'}
+              onClick={handleStart}
+              className="btn-gold-glow py-3 rounded-2xl text-lg disabled:opacity-55"
+            >
+              {room.status === 'starting'
+                ? `STARTING IN ${countdownSec || 1}...`
+                : roomBusy === 'start'
+                ? 'STARTING...'
+                : connectedLobbyCount < 2
+                ? 'NEED 2+ PLAYERS'
+                : 'START MATCH'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="py-3 px-2 rounded-2xl text-xs font-display font-black tracking-wider uppercase bg-slate-900/90 border border-[#DAB36C]/35 text-slate-300 disabled:opacity-90"
+            >
+              {room.status === 'starting'
+                ? `STARTING IN ${countdownSec || 1}...`
+                : 'WAITING FOR HOST TO START...'}
+            </button>
+          )}
         </div>
       )}
 

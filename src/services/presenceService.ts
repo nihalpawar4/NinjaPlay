@@ -1,8 +1,6 @@
 import {
-  limitToLast,
   onDisconnect,
   onValue,
-  query,
   ref,
   remove,
   serverTimestamp,
@@ -10,11 +8,12 @@ import {
   update,
 } from 'firebase/database';
 import { auth, rtdb } from '../firebase/firebaseConfig';
-import { AvatarId, HeroId, OnlinePlayer, PlayerProgress } from '../types/game';
+import { AvatarId, HeroId, OnlinePlayer, PetId, PlayerProgress } from '../types/game';
+import { asRecord } from '../utils/rtdbSafe';
 import { hasGoldPassCrest, isPlayPassActive } from './playPassService';
 
-export const PRESENCE_HEARTBEAT_MS = 20_000;
-export const PRESENCE_FRESH_WINDOW_MS = 45_000;
+export const PRESENCE_HEARTBEAT_MS = 25_000;
+export const PRESENCE_FRESH_WINDOW_MS = 90_000;
 
 /**
  * Recursively strips `undefined` fields (and converts NaN/Infinity numbers safely)
@@ -99,7 +98,8 @@ export function isPlayerLiveOnline(
         ? player.lastSeen
         : 0;
     if (!Number.isFinite(stamp) || stamp <= 0) return false;
-    return serverNow - stamp <= PRESENCE_FRESH_WINDOW_MS;
+    const ageMs = serverNow - stamp;
+    return ageMs >= -120_000 && ageMs <= PRESENCE_FRESH_WINDOW_MS;
   }
   return Boolean(player.id && player.name);
 }
@@ -133,7 +133,9 @@ class NinjaPresenceService {
       nickname: progress.playerName,
       avatarId: progress.avatarId,
       heroId: progress.equippedHero,
+      petId: progress.equippedPet,
       equippedHero: progress.equippedHero,
+      equippedPet: progress.equippedPet,
       level: progress.level,
       wins: progress.wins,
       gems: progress.gems,
@@ -333,58 +335,66 @@ class NinjaPresenceService {
     startServerTimeOffsetMonitor();
 
     if (!this.unsubFeed) {
-      const feedQuery = query(ref(rtdb, 'presence'), limitToLast(40));
+      const feedRef = ref(rtdb, 'presence');
       this.unsubFeed = onValue(
-        feedQuery,
+        feedRef,
         (snap) => {
           this.presenceMap.clear();
-          const val = snap.val() as Record<string, Record<string, unknown>> | null;
-          if (val) {
-            const selfUid = auth.currentUser?.uid || '';
-            const serverNow = getServerNow();
-            Object.entries(val).forEach(([keyUid, raw]) => {
-              if (!raw || typeof raw !== 'object') return;
-              const uid = String(raw.uid ?? raw.id ?? keyUid);
-              const name = String(raw.nickname ?? raw.name ?? '').trim();
-              if (!uid || !name) return;
+          const val = asRecord<Record<string, unknown>>(snap.val());
+          const selfUid = auth.currentUser?.uid || '';
+          const serverNow = getServerNow();
+          Object.entries(val).forEach(([keyUid, raw]) => {
+            if (!raw || typeof raw !== 'object') return;
+            const uid = String(raw.uid ?? raw.id ?? keyUid);
+            const name = String(raw.nickname ?? raw.name ?? '').trim();
+            if (!uid || !name) return;
 
-              const lastActiveAt = Number(raw.lastActiveAt ?? raw.lastSeen ?? 0);
-              const online = raw.online === true;
-              const candidate: OnlinePlayer = {
-                id: uid,
-                name,
-                avatarId: (raw.avatarId as AvatarId) ?? 'rabbit',
-                equippedHero: (raw.heroId ?? raw.equippedHero) as HeroId | undefined,
-                level: Number(raw.level ?? 1),
-                wins: Number(raw.wins ?? 0),
-                gems: Number(raw.gems ?? 0),
-                hasActivePass: Boolean(raw.hasActivePass),
-                playPassType: (raw.playPassType as OnlinePlayer['playPassType']) ?? 'none',
-                status: (raw.status as OnlinePlayer['status']) ?? 'Home Hub',
-                favoriteGame: (raw.favoriteGame as OnlinePlayer['favoriteGame']) ?? 'bingo25',
-                stackStormWins: Number(raw.stackStormWins ?? 0),
-                stackStormBestHeightM: Number(raw.stackStormBestHeightM ?? 0),
-                glowTrailsWins: Number(raw.glowTrailsWins ?? 0),
-                glowTrailsBestPct: Number(raw.glowTrailsBestPct ?? 0),
-                monsoonLaneWins: Number(raw.monsoonLaneWins ?? 0),
-                monsoonLaneBestKites: Number(raw.monsoonLaneBestKites ?? 0),
-                marbleRushWins: Number(raw.marbleRushWins ?? 0),
-                marbleRushBestTimeSec:
-                  typeof raw.marbleRushBestTimeSec === 'number' ? raw.marbleRushBestTimeSec : undefined,
-                online,
-                lastActiveAt,
-                lastSeen: lastActiveAt,
-                isSelf: uid === selfUid,
-              };
+            const lastActiveAt = Number(raw.lastActiveAt ?? raw.lastSeen ?? 0);
+            const online = raw.online === true;
+            const heroId = (raw.heroId ?? raw.equippedHero) as HeroId | undefined;
+            const petId = (raw.petId ?? raw.equippedPet ?? raw.avatarId) as PetId | undefined;
+            const candidate: OnlinePlayer = {
+              id: uid,
+              uid,
+              name,
+              nickname: name,
+              avatarId: (raw.avatarId as AvatarId) ?? 'rabbit',
+              heroId,
+              petId,
+              equippedHero: heroId,
+              equippedPet: petId,
+              level: Number(raw.level ?? 1),
+              wins: Number(raw.wins ?? 0),
+              gamesPlayed: Number(raw.gamesPlayed ?? 0),
+              gems: Number(raw.gems ?? 0),
+              hasActivePass: Boolean(raw.hasActivePass),
+              playPassType: (raw.playPassType as OnlinePlayer['playPassType']) ?? 'none',
+              status: (raw.status as OnlinePlayer['status']) ?? 'Home Hub',
+              favoriteGame: (raw.favoriteGame as OnlinePlayer['favoriteGame']) ?? 'bingo25',
+              stackStormWins: Number(raw.stackStormWins ?? 0),
+              stackStormBestHeightM: Number(raw.stackStormBestHeightM ?? 0),
+              glowTrailsWins: Number(raw.glowTrailsWins ?? 0),
+              glowTrailsBestPct: Number(raw.glowTrailsBestPct ?? 0),
+              monsoonLaneWins: Number(raw.monsoonLaneWins ?? 0),
+              monsoonLaneBestKites: Number(raw.monsoonLaneBestKites ?? 0),
+              marbleRushWins: Number(raw.marbleRushWins ?? 0),
+              marbleRushBestTimeSec:
+                typeof raw.marbleRushBestTimeSec === 'number' ? raw.marbleRushBestTimeSec : undefined,
+              online,
+              lastActiveAt,
+              lastSeen: lastActiveAt,
+              isSelf: uid === selfUid,
+            };
 
-              if (isPlayerLiveOnline(candidate, serverNow)) {
-                this.presenceMap.set(uid, candidate);
-              }
-            });
-          }
+            if (isPlayerLiveOnline(candidate, serverNow)) {
+              this.presenceMap.set(uid, candidate);
+            }
+          });
           this.emitPresence();
         },
-        () => {}
+        (err) => {
+          console.error('[PresenceFeed]', err);
+        }
       );
     }
 

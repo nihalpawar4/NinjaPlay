@@ -234,6 +234,10 @@ function NinjaPlayAppShell() {
       setOnlinePlayers(list);
     });
     const unsubInvites = backend.subscribeInvites((inv) => {
+      if (!inv) {
+        setIncomingInvite(null);
+        return;
+      }
       sfx.reward();
       setIncomingInvite(inv);
     });
@@ -889,6 +893,13 @@ function NinjaPlayAppShell() {
     format: RoomFormat = 'ffa',
     levelOverride?: number
   ) => {
+    const prevCode = activeRoomRef.current?.code;
+    activeRoomRef.current = null;
+    setActiveRoom(null);
+    if (prevCode) {
+      backend.clearCachedRoom(prevCode);
+      void backend.leaveRoom(prevCode, progress.playerId);
+    }
     setSelectedGame(gameId);
     setActiveRival(null);
     setActiveTrial(null);
@@ -900,7 +911,15 @@ function NinjaPlayAppShell() {
   };
 
   const handleJoinRoomCodeFlow = async (code: string): Promise<boolean> => {
-    const joined = await backend.joinRoom(code, progress);
+    const upper = code.trim().toUpperCase();
+    const prevCode = activeRoomRef.current?.code;
+    activeRoomRef.current = null;
+    setActiveRoom(null);
+    if (prevCode && prevCode !== upper) {
+      void backend.leaveRoom(prevCode, progress.playerId);
+    }
+    backend.clearCachedRoom(upper);
+    const joined = await backend.joinRoom(upper, progress);
     if (!joined) return false;
     setActiveRival(null);
     setActiveTrial(null);
@@ -961,21 +980,21 @@ function NinjaPlayAppShell() {
     const inv = inviteArg ?? incomingInvite;
     if (!inv || inviteBusy) return;
     setInviteBusy(true);
+    const targetCode = inv.roomCode.trim().toUpperCase();
+    const prevCode = activeRoomRef.current?.code;
+    activeRoomRef.current = null;
+    setActiveRoom(null);
     try {
-      const active = await backend.verifyActiveRoom(inv.roomCode);
-      if (!active) {
-        setIncomingInvite(null);
-        backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
-        sfx.error();
-        showToast('Room closed or no longer available');
-        return;
+      if (prevCode && prevCode !== targetCode) {
+        void backend.leaveRoom(prevCode, progress.playerId);
       }
-      const joined = await backend.joinRoom(inv.roomCode, progress);
+      backend.clearCachedRoom(targetCode);
+      const joined = await backend.joinRoom(targetCode, progress);
       setIncomingInvite(null);
       backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
       if (!joined) {
         sfx.error();
-        showToast('Room closed or no longer available');
+        showToast('Room not found or already ended.');
         return;
       }
       setActiveRival(null);
@@ -992,6 +1011,8 @@ function NinjaPlayAppShell() {
         navigateTo({ kind: 'room', roomCode: joined.code }, 'push');
       }
     } catch (err) {
+      setIncomingInvite(null);
+      backend.dismissInvite(progress.playerId, inv.id).catch(() => {});
       sfx.error();
       showToast(
         err instanceof Error && err.message

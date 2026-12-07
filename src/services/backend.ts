@@ -32,6 +32,7 @@ import {
   signInWithGoogleAccount as signInWithGoogleRtdb,
   signOutUserSession,
   subscribeHardAuthGate,
+  syncLeaderboardEntry,
   syncRtdbGemTransaction,
   toRtdbRoomPayload,
   verifyActiveRoomInRtdb,
@@ -44,7 +45,7 @@ import {
   presenceService,
   sanitizeForRtdb,
 } from './presenceService';
-import { asArray } from '../utils/rtdbSafe';
+import { asArray, asRecord } from '../utils/rtdbSafe';
 import { sortRoomPlayersDeterministically } from '../utils/playerIdentity';
 import { GAMES_CATALOG } from '../games/registry';
 import {
@@ -52,11 +53,11 @@ import {
   limitToLast,
   onDisconnect,
   onValue,
-  orderByChild,
   query,
   ref,
   remove,
   runTransaction,
+  serverTimestamp,
   set,
   update,
 } from 'firebase/database';
@@ -276,30 +277,6 @@ function normalizeProgress(raw: Partial<PlayerProgress> | null | undefined, uid?
   return applyPlayPassExpiration(baseNormalized).nextProgress;
 }
 
-function buildLeaderboardSummary(p: PlayerProgress) {
-  const passActive = hasGoldPassCrest(p.playPass);
-  return {
-    id: p.playerId,
-    name: p.playerName,
-    avatarId: p.avatarId,
-    level: p.level,
-    wins: p.wins,
-    totalWins: p.wins,
-    gems: p.gems,
-    hasActivePass: passActive,
-    playPassType: passActive ? p.playPass?.type ?? 'none' : 'none',
-    stackStormWins: p.stackStormWins ?? 0,
-    stackStormBestHeightM: p.stackStormBestHeightM ?? 0,
-    glowTrailsWins: p.glowTrailsWins ?? 0,
-    glowTrailsBestPct: p.glowTrailsBestPct ?? 0,
-    monsoonLaneWins: p.monsoonLaneWins ?? 0,
-    monsoonLaneBestKites: p.monsoonLaneBestKites ?? 0,
-    marbleRushWins: p.marbleRushWins ?? 0,
-    marbleRushBestTimeSec: p.marbleRushBestTimeSec ?? 0,
-    updatedAt: Date.now(),
-  };
-}
-
 class NinjaBackendService {
   private progressListeners = new Set<(p: PlayerProgress) => void>();
   private authListeners = new Set<(status: AuthAccountStatus) => void>();
@@ -326,9 +303,12 @@ class NinjaBackendService {
     progress: null,
   };
   private presenceListeners = new Set<(list: OnlinePlayer[]) => void>();
+  private leaderboardErrorListeners = new Set<(error: string | null) => void>();
   private roomListeners = new Map<string, Set<(room: GameRoom | null) => void>>();
   private playPassExpiredListeners = new Set<(info: { wasWelcomeTrial: boolean }) => void>();
   private currentPresenceStatus: OnlinePlayer['status'] = 'Home Hub';
+  private lastLeaderboardError: string | null = null;
+  private retryLeaderboardFn: (() => void) | null = null;
 
   private rtdbLeaderboardMap = new Map<string, OnlinePlayer>();
   private rtdbPresenceMap = new Map<string, OnlinePlayer>();
@@ -460,6 +440,7 @@ class NinjaBackendService {
     setLedgerBalance(progress.gems);
     this.writeCacheProgress(progress);
     this.publishPresence(progress, 'Home Hub', true);
+    void syncLeaderboardEntry(snap.user.uid, progress);
     if (rawTrialExpiredBeforeNormalize) {
       void expirePlayPassInRtdb(snap.user.uid);
       this.playPassExpiredListeners.forEach((cb) => cb({ wasWelcomeTrial: true }));
@@ -691,6 +672,7 @@ class NinjaBackendService {
     };
     this.writeCacheProgress(nextProgress);
     this.publishPresence(nextProgress, this.currentPresenceStatus, true);
+    void syncLeaderboardEntry(user.uid, nextProgress);
     this.progressListeners.forEach((cb) => cb(nextProgress));
     return { ok: true, progress: nextProgress };
   }
@@ -723,7 +705,7 @@ class NinjaBackendService {
       saveUserProfileToRtdb(targetUid, latest, auth.currentUser?.email).catch((err) => {
         console.error(`[RTDB Write Failed] users/${targetUid}/profile:`, err);
       });
-      set(ref(rtdb, `leaderboard/${targetUid}`), buildLeaderboardSummary(latest)).catch((err) => {
+      syncLeaderboardEntry(targetUid, latest).catch((err) => {
         console.error(`[RTDB Write Failed] leaderboard/${targetUid}:`, err);
       });
     }, 650);
@@ -772,44 +754,53 @@ class NinjaBackendService {
       });
     }
 
-    const foregroundSelf = Boolean(
-      auth.currentUser && !auth.currentUser.isAnonymous && isPresenceVisibilityForeground()
-    );
+    const isSignedInRealUser = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const foregroundSelf = Boolean(isSignedInRealUser && isPresenceVisibilityForeground());
 
-    merged.set(selfUid, {
-      id: selfUid,
-      name: self.playerName,
-      avatarId: self.avatarId,
-      equippedHero: self.equippedHero,
-      level: self.level,
-      wins: self.wins,
-      gems: getGemBalance(),
-      hasActivePass: hasGoldPassCrest(self.playPass),
-      playPassType: isPlayPassActive(self.playPass) ? self.playPass?.type ?? 'none' : 'none',
-      status: this.currentPresenceStatus,
-      favoriteGame:
-        this.currentPresenceStatus === 'Stack Storm'
-          ? 'stackstorm'
-          : this.currentPresenceStatus === 'Glow Trails'
-          ? 'glowtrails'
-          : this.currentPresenceStatus === 'Monsoon Lane'
-          ? 'monsoonlane'
-          : this.currentPresenceStatus === 'Marble Rush'
-          ? 'marblerush'
-          : 'bingo25',
-      stackStormWins: self.stackStormWins ?? 0,
-      stackStormBestHeightM: self.stackStormBestHeightM ?? 0,
-      glowTrailsWins: self.glowTrailsWins ?? 0,
-      glowTrailsBestPct: self.glowTrailsBestPct ?? 0,
-      monsoonLaneWins: self.monsoonLaneWins ?? 0,
-      monsoonLaneBestKites: self.monsoonLaneBestKites ?? 0,
-      marbleRushWins: self.marbleRushWins ?? 0,
-      marbleRushBestTimeSec: self.marbleRushBestTimeSec ?? 0,
-      online: foregroundSelf,
-      lastActiveAt: foregroundSelf ? serverNow : 0,
-      isSelf: true,
-      lastSeen: foregroundSelf ? serverNow : 0,
-    });
+    if (isSignedInRealUser && selfUid && !selfUid.startsWith('local_') && selfUid !== 'guest') {
+      merged.set(selfUid, {
+        id: selfUid,
+        uid: selfUid,
+        name: self.playerName,
+        nickname: self.playerName,
+        avatarId: self.avatarId,
+        heroId: self.equippedHero,
+        petId: self.equippedPet,
+        equippedHero: self.equippedHero,
+        equippedPet: self.equippedPet,
+        level: self.level,
+        wins: self.wins,
+        totalWins: self.wins,
+        gamesPlayed: self.totalMatches ?? 0,
+        gems: getGemBalance(),
+        hasPlayPass: hasGoldPassCrest(self.playPass),
+        hasActivePass: hasGoldPassCrest(self.playPass),
+        playPassType: isPlayPassActive(self.playPass) ? self.playPass?.type ?? 'none' : 'none',
+        status: this.currentPresenceStatus,
+        favoriteGame:
+          this.currentPresenceStatus === 'Stack Storm'
+            ? 'stackstorm'
+            : this.currentPresenceStatus === 'Glow Trails'
+            ? 'glowtrails'
+            : this.currentPresenceStatus === 'Monsoon Lane'
+            ? 'monsoonlane'
+            : this.currentPresenceStatus === 'Marble Rush'
+            ? 'marblerush'
+            : 'bingo25',
+        stackStormWins: self.stackStormWins ?? 0,
+        stackStormBestHeightM: self.stackStormBestHeightM ?? 0,
+        glowTrailsWins: self.glowTrailsWins ?? 0,
+        glowTrailsBestPct: self.glowTrailsBestPct ?? 0,
+        monsoonLaneWins: self.monsoonLaneWins ?? 0,
+        monsoonLaneBestKites: self.monsoonLaneBestKites ?? 0,
+        marbleRushWins: self.marbleRushWins ?? 0,
+        marbleRushBestTimeSec: self.marbleRushBestTimeSec ?? 0,
+        online: foregroundSelf,
+        lastActiveAt: foregroundSelf ? serverNow : 0,
+        isSelf: true,
+        lastSeen: foregroundSelf ? serverNow : 0,
+      });
+    }
 
     return Array.from(merged.values());
   }
@@ -817,6 +808,23 @@ class NinjaBackendService {
   private emitCombinedPlayers(): void {
     const list = this.buildCombinedPlayers();
     this.presenceListeners.forEach((cb) => cb(list));
+  }
+
+  private emitLeaderboardError(error: string | null): void {
+    this.lastLeaderboardError = error;
+    this.leaderboardErrorListeners.forEach((cb) => cb(error));
+  }
+
+  public subscribeLeaderboardError(cb: (error: string | null) => void): () => void {
+    this.leaderboardErrorListeners.add(cb);
+    cb(this.lastLeaderboardError);
+    return () => {
+      this.leaderboardErrorListeners.delete(cb);
+    };
+  }
+
+  public retryLeaderboard(): void {
+    this.retryLeaderboardFn?.();
   }
 
   public subscribeOnlineAndLeaderboard(cb: (players: OnlinePlayer[]) => void): () => void {
@@ -834,51 +842,82 @@ class NinjaBackendService {
       this.emitCombinedPlayers();
     });
 
-    const lbQuery = query(ref(rtdb, 'leaderboard'), orderByChild('wins'), limitToLast(25));
-    const unsubLb = onValue(
-      lbQuery,
-      (snap) => {
-        this.rtdbLeaderboardMap.clear();
-        const val = snap.val() as Record<string, Partial<OnlinePlayer>> | null;
-        if (val) {
+    let unsubLb: (() => void) | null = null;
+    const attachLb = () => {
+      unsubLb?.();
+      unsubLb = onValue(
+        ref(rtdb, 'leaderboard'),
+        (snap) => {
+          this.rtdbLeaderboardMap.clear();
+          const val = asRecord<Record<string, unknown>>(snap.val());
           const selfId = auth.currentUser?.uid || this.readCacheProgress().playerId;
-          Object.values(val).forEach((d) => {
-            if (!d?.id || !d?.name) return;
-            this.rtdbLeaderboardMap.set(d.id, {
-              id: d.id,
-              name: d.name,
+          Object.entries(val).forEach(([keyUid, raw]) => {
+            if (!raw || typeof raw !== 'object') return;
+            const d = raw as Record<string, unknown>;
+            const uid = String(d.uid ?? d.id ?? keyUid).trim();
+            const name = String(d.nickname ?? d.name ?? '').trim();
+            if (!uid || !name) return;
+            const wins = Math.max(0, Number(d.wins ?? d.totalWins ?? 0) || 0);
+            const gamesPlayed = Math.max(0, Number(d.gamesPlayed ?? d.totalMatches ?? wins) || 0);
+            const heroId = (d.heroId ?? d.equippedHero) as HeroId | undefined;
+            const petId = (d.petId ?? d.equippedPet ?? d.avatarId) as PetId | undefined;
+            const passFlag = Boolean(d.hasPlayPass ?? d.hasActivePass);
+            this.rtdbLeaderboardMap.set(uid, {
+              id: uid,
+              uid,
+              name,
+              nickname: name,
               avatarId: (d.avatarId as AvatarId) ?? 'rabbit',
-              level: d.level ?? 1,
-              wins: d.wins ?? (d as { totalWins?: number }).totalWins ?? 0,
-              gems: d.gems ?? 0,
-              hasActivePass: Boolean(d.hasActivePass),
-              playPassType: d.playPassType ?? 'none',
+              heroId,
+              petId,
+              equippedHero: heroId,
+              equippedPet: petId,
+              level: Math.max(1, Number(d.level ?? 1) || 1),
+              wins,
+              totalWins: wins,
+              gamesPlayed,
+              gems: Math.max(0, Number(d.gems ?? 0) || 0),
+              hasPlayPass: passFlag,
+              hasActivePass: passFlag,
+              playPassType: (d.playPassType as OnlinePlayer['playPassType']) ?? 'none',
               status: 'Home Hub',
-              favoriteGame: d.favoriteGame ?? 'bingo25',
-              stackStormWins: d.stackStormWins ?? 0,
-              stackStormBestHeightM: d.stackStormBestHeightM ?? 0,
-              glowTrailsWins: d.glowTrailsWins ?? 0,
-              glowTrailsBestPct: d.glowTrailsBestPct ?? 0,
-              monsoonLaneWins: d.monsoonLaneWins ?? 0,
-              monsoonLaneBestKites: d.monsoonLaneBestKites ?? 0,
-              marbleRushWins: d.marbleRushWins ?? 0,
-              marbleRushBestTimeSec: d.marbleRushBestTimeSec ?? 0,
+              favoriteGame: (d.favoriteGame as GameId) ?? 'bingo25',
+              stackStormWins: Math.max(0, Number(d.stackStormWins ?? 0) || 0),
+              stackStormBestHeightM: Math.max(0, Number(d.stackStormBestHeightM ?? 0) || 0),
+              glowTrailsWins: Math.max(0, Number(d.glowTrailsWins ?? 0) || 0),
+              glowTrailsBestPct: Math.max(0, Number(d.glowTrailsBestPct ?? 0) || 0),
+              monsoonLaneWins: Math.max(0, Number(d.monsoonLaneWins ?? 0) || 0),
+              monsoonLaneBestKites: Math.max(0, Number(d.monsoonLaneBestKites ?? 0) || 0),
+              marbleRushWins: Math.max(0, Number(d.marbleRushWins ?? 0) || 0),
+              marbleRushBestTimeSec: Math.max(0, Number(d.marbleRushBestTimeSec ?? 0) || 0),
               online: false,
               lastActiveAt: 0,
-              isSelf: d.id === selfId,
-              lastSeen: d.lastSeen ?? Date.now(),
+              isSelf: uid === selfId,
+              lastSeen: Number(d.updatedAt ?? d.lastSeen ?? 0) || Date.now(),
+              updatedAt: Number(d.updatedAt ?? d.lastSeen ?? 0) || Date.now(),
             });
           });
+          this.emitLeaderboardError(null);
+          this.emitCombinedPlayers();
+        },
+        (err) => {
+          console.error('[RTDB LeaderboardRead]', err);
+          this.emitLeaderboardError('Unable to load leaderboard');
         }
-        this.emitCombinedPlayers();
-      },
-      () => {}
-    );
+      );
+    };
+
+    attachLb();
+    this.retryLeaderboardFn = attachLb;
 
     return () => {
       this.presenceListeners.delete(cb);
       unsubPresence();
-      unsubLb();
+      unsubLb?.();
+      unsubLb = null;
+      if (this.retryLeaderboardFn === attachLb) {
+        this.retryLeaderboardFn = null;
+      }
     };
   }
 
@@ -1504,21 +1543,159 @@ class NinjaBackendService {
     };
   }
 
-  public async startRoomMatch(code: string): Promise<GameRoom | null> {
-    const upper = code.toUpperCase();
-    let room: GameRoom | null = this.readCacheRooms()[upper] ?? null;
+  private ensureBalancedTeams(room: GameRoom, rawPlayers: RoomParticipant[]): RoomParticipant[] {
+    const sorted = sortRoomPlayersDeterministically(rawPlayers);
+    const isTeam = room.roomFormat === 'team_2v2' || room.mode === 'team';
+    if (!isTeam) {
+      return sorted.map((p, idx) => ({
+        ...p,
+        isHost: idx === 0 || p.id === room.hostId,
+      }));
+    }
+    const withTeams = sorted.map((p, idx) => ({
+      ...p,
+      isHost: p.id === room.hostId || idx === 0,
+      team: p.team === 'gold' || p.team === 'emerald' ? p.team : idx % 2 === 0 ? ('gold' as const) : ('emerald' as const),
+    }));
+    const goldCount = withTeams.filter((p) => p.team === 'gold').length;
+    const emeraldCount = withTeams.filter((p) => p.team === 'emerald').length;
+    if (withTeams.length >= 2 && (goldCount === 0 || emeraldCount === 0)) {
+      return withTeams.map((p, idx) => ({
+        ...p,
+        team: idx % 2 === 0 ? 'gold' : 'emerald',
+      }));
+    }
+    return withTeams;
+  }
+
+  public clearCachedRoom(code?: string): void {
     try {
-      const snap = await get(ref(rtdb, `rooms/${upper}`));
-      if (snap.exists()) room = normalizeRoomFromRtdb(snap.val());
+      if (typeof sessionStorage === 'undefined') return;
+      if (!code) {
+        sessionStorage.removeItem(CACHE_ROOMS_KEY);
+        return;
+      }
+      const upper = code.trim().toUpperCase();
+      const rooms = this.readCacheRooms();
+      delete rooms[upper];
+      sessionStorage.setItem(CACHE_ROOMS_KEY, JSON.stringify(rooms));
     } catch {
       // ignore
     }
-    const roomPlayers = sortRoomPlayersDeterministically(asArray(room?.players));
-    if (!room || roomPlayers.length < 2) return null;
+  }
 
-    const updated = this.buildFreshRoomWithMatch(room, roomPlayers, Math.max(1, room.matchRound ?? 1));
+  public async beginRoomCountdown(code: string): Promise<GameRoom | null> {
+    const upper = code.trim().toUpperCase();
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous) {
+      throw new Error('Sign in required to start a match.');
+    }
+
+    const snap = await get(ref(rtdb, `rooms/${upper}`));
+    if (!snap.exists()) {
+      throw new Error('Room not found or already ended.');
+    }
+    const room = normalizeRoomFromRtdb(snap.val());
+    if (!room || room.status === 'finished' || room.status === 'abandoned') {
+      throw new Error('Room not found or already ended.');
+    }
+    if (room.hostId !== user.uid) {
+      throw new Error('Only the room host can start the match.');
+    }
+    if (room.status === 'playing') {
+      return room;
+    }
+
+    const activePlayers = sortRoomPlayersDeterministically(asArray(room.players)).filter(
+      (p) => p.connected !== false && !p.isBotControlled
+    );
+    if (activePlayers.length < 2) {
+      throw new Error(`Share code ${upper} so at least 2 players are in the lobby!`);
+    }
+
+    if (room.status === 'starting' && typeof room.launchAt === 'number' && room.launchAt > getServerNow()) {
+      this.writeCacheRoom(room);
+      return room;
+    }
+
+    const balancedPlayers = this.ensureBalancedTeams(room, activePlayers);
+    const launchAt = getServerNow() + 3000;
+    const nextRoom: GameRoom = {
+      ...room,
+      status: 'starting',
+      countdownStartedAt: getServerNow(),
+      launchAt,
+      players: balancedPlayers,
+      updatedAt: Date.now(),
+    };
+
+    const payload = toRtdbRoomPayload(nextRoom);
+    await update(ref(rtdb, `rooms/${upper}`), {
+      status: 'starting',
+      countdownStartedAt: serverTimestamp(),
+      launchAt,
+      players: payload.players,
+      mode: payload.mode,
+      roomFormat: payload.roomFormat,
+      updatedAt: serverTimestamp(),
+    });
+    this.writeCacheRoom(nextRoom);
+    return nextRoom;
+  }
+
+  public async finalizeCountdownStart(code: string): Promise<GameRoom | null> {
+    const upper = code.trim().toUpperCase();
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous) {
+      throw new Error('Sign in required to start a match.');
+    }
+
+    const snap = await get(ref(rtdb, `rooms/${upper}`));
+    if (!snap.exists()) {
+      throw new Error('Room not found or already ended.');
+    }
+    const room = normalizeRoomFromRtdb(snap.val());
+    if (!room || room.status === 'finished' || room.status === 'abandoned') {
+      throw new Error('Room not found or already ended.');
+    }
+    if (room.status === 'playing') {
+      this.writeCacheRoom(room);
+      return room;
+    }
+
+    const latestPlayers = sortRoomPlayersDeterministically(asArray(room.players)).filter(
+      (p) => p.connected !== false && !p.isBotControlled
+    );
+    if (latestPlayers.length < 2) {
+      const reverted: GameRoom = {
+        ...room,
+        status: 'waiting',
+        countdownStartedAt: null,
+        launchAt: null,
+        updatedAt: Date.now(),
+      };
+      await update(ref(rtdb, `rooms/${upper}`), {
+        status: 'waiting',
+        countdownStartedAt: null,
+        launchAt: null,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      this.writeCacheRoom(reverted);
+      throw new Error('Need at least 2 connected players to start.');
+    }
+
+    const balancedPlayers = this.ensureBalancedTeams(room, latestPlayers);
+    const updated = this.buildFreshRoomWithMatch(
+      { ...room, countdownStartedAt: null, launchAt: null },
+      balancedPlayers,
+      Math.max(1, room.matchRound ?? 1)
+    );
     await this.updateRoom(updated, true);
     return updated;
+  }
+
+  public async startRoomMatch(code: string): Promise<GameRoom | null> {
+    return this.finalizeCountdownStart(code);
   }
 
   public async launchAcceptedRematch(
@@ -1643,55 +1820,81 @@ class NinjaBackendService {
     await remove(ref(rtdb, `invites/${playerId}/${inviteId}`)).catch(() => {});
   }
 
-  public subscribeInvites(cb: (invite: RoomInvite) => void): () => void {
+  public subscribeInvites(cb: (invite: RoomInvite | null) => void): () => void {
     if (typeof window === 'undefined') return () => {};
     let activeUnsub: (() => void) | null = null;
+    let evalGen = 0;
     const processedInvalid = new Set<string>();
 
     const attachForUid = (uid: string | null) => {
       activeUnsub?.();
       activeUnsub = null;
-      if (!uid) return;
-      const invRef = query(ref(rtdb, `invites/${uid}`), limitToLast(5));
+      if (!uid) {
+        cb(null);
+        return;
+      }
+      const invRef = query(ref(rtdb, `invites/${uid}`), limitToLast(8));
       activeUnsub = onValue(
         invRef,
         (snap) => {
-          const val = snap.val() as Record<string, RoomInvite> | null;
-          if (!val) return;
-          const serverNow = getServerNow();
-          const sorted = Object.entries(val)
-            .map(([key, item]) => ({ ...item, id: item.id || key }))
-            .sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
-
-          const candidate = sorted[0];
-          if (!candidate || processedInvalid.has(candidate.id)) return;
-
-          const createdAt = Number(candidate.createdAt ?? 0);
-          const expiresAt = Number(candidate.expiresAt ?? 0);
-          const expiredByAge = createdAt > 0 && serverNow - createdAt > 180_000;
-          const expiredByExp = expiresAt > 0 && serverNow > expiresAt;
-          if (expiredByAge || expiredByExp) {
-            processedInvalid.add(candidate.id);
-            void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+          const gen = ++evalGen;
+          const val = asRecord<RoomInvite>(snap.val());
+          const entries = Object.entries(val);
+          if (entries.length === 0) {
+            cb(null);
             return;
           }
+          const serverNow = getServerNow();
+          const sorted = entries
+            .map(([key, item]) => ({ ...item, id: item?.id || key }))
+            .filter((item) => Boolean(item && item.roomCode))
+            .sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
 
-          void verifyActiveRoomInRtdb(candidate.roomCode).then((activeRoom) => {
-            if (!activeRoom) {
-              processedInvalid.add(candidate.id);
-              void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+          void (async () => {
+            for (const candidate of sorted) {
+              if (gen !== evalGen) return;
+              if (!candidate?.id || processedInvalid.has(candidate.id)) continue;
+
+              const createdAt = Number(candidate.createdAt ?? 0);
+              const expiresAt = Number(candidate.expiresAt ?? 0);
+              const expiredByAge = createdAt > 0 && serverNow - createdAt > 180_000;
+              const expiredByExp = expiresAt > 0 && serverNow > expiresAt;
+              if (expiredByAge || expiredByExp) {
+                processedInvalid.add(candidate.id);
+                void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+                continue;
+              }
+
+              const activeRoom = await verifyActiveRoomInRtdb(candidate.roomCode);
+              if (gen !== evalGen) return;
+              const blockedMidMatch =
+                !activeRoom ||
+                (activeRoom.status === 'playing' &&
+                  !activeRoom.players.some((p) => p.id === uid || p.uid === uid));
+              if (blockedMidMatch) {
+                processedInvalid.add(candidate.id);
+                void remove(ref(rtdb, `invites/${uid}/${candidate.id}`)).catch(() => {});
+                continue;
+              }
+
+              cb(candidate);
               return;
             }
-            cb(candidate);
-          });
+            if (gen === evalGen) {
+              cb(null);
+            }
+          })();
         },
-        () => {}
+        (err) => {
+          console.error('[RTDB Invites]', err);
+        }
       );
     };
 
     attachForUid(auth.currentUser?.uid ?? null);
     const unsubAuth = onAuthStateChanged(auth, (u) => attachForUid(u?.uid ?? null));
     return () => {
+      evalGen++;
       activeUnsub?.();
       unsubAuth();
     };

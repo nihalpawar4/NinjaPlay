@@ -112,6 +112,7 @@ export const LiveRanks: React.FC<{
   const [inviteStatus, setInviteStatus] = useState<Record<string, 'sending' | 'invited'>>({});
   const [creatingRoom, setCreatingRoom] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [leaderboardError, setLeaderboardError] = useState<string | null>(null);
   const [createdRoom, setCreatedRoom] = useState<GameRoom | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const inviteTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
@@ -122,6 +123,10 @@ export const LiveRanks: React.FC<{
   useEffect(() => {
     setTab(initialMode);
   }, [initialMode]);
+
+  useEffect(() => {
+    return backend.subscribeLeaderboardError((err) => setLeaderboardError(err));
+  }, []);
 
   useEffect(() => {
     setLedgerBalance(getGemBalance());
@@ -135,10 +140,19 @@ export const LiveRanks: React.FC<{
     };
   }, []);
 
-  const liveOnlinePlayers = useMemo(
-    () => players.filter((p) => isPlayerLiveOnline(p)),
-    [players]
-  );
+  const liveOnlinePlayers = useMemo(() => {
+    const online = players.filter((p) => isPlayerLiveOnline(p));
+    return [...online].sort((a, b) => {
+      const aSelf = Boolean(a.isSelf || a.id === progress.playerId);
+      const bSelf = Boolean(b.isSelf || b.id === progress.playerId);
+      if (aSelf !== bSelf) return aSelf ? -1 : 1;
+      return (
+        (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) ||
+        b.wins - a.wins ||
+        (a.name || '').localeCompare(b.name || '')
+      );
+    });
+  }, [players, progress.playerId]);
 
   const trueGems = Math.max(0, Number.isFinite(ledgerBalance) ? ledgerBalance : progress.gems);
   const displayedGems = Math.max(0, trueGems - pendingVisualDelta);
@@ -153,8 +167,12 @@ export const LiveRanks: React.FC<{
         ...p,
         isSelf: true,
         name: progress.playerName,
+        nickname: progress.playerName,
         avatarId: progress.avatarId,
+        heroId: progress.equippedHero,
+        petId: progress.equippedPet,
         wins: progress.wins,
+        gamesPlayed: progress.totalMatches ?? p.gamesPlayed ?? 0,
         stackStormWins: progress.stackStormWins ?? p.stackStormWins ?? 0,
         glowTrailsWins: progress.glowTrailsWins ?? p.glowTrailsWins ?? 0,
         monsoonLaneWins: progress.monsoonLaneWins ?? p.monsoonLaneWins ?? 0,
@@ -165,13 +183,18 @@ export const LiveRanks: React.FC<{
       };
     });
 
-    if (!seenSelf) {
+    if (!seenSelf && progress.playerId && !progress.playerId.startsWith('local_')) {
       normalized.push({
         id: progress.playerId,
+        uid: progress.playerId,
         name: progress.playerName,
+        nickname: progress.playerName,
         avatarId: progress.avatarId,
+        heroId: progress.equippedHero,
+        petId: progress.equippedPet,
         level: progress.level,
         wins: progress.wins,
+        gamesPlayed: progress.totalMatches ?? 0,
         gems: trueGems,
         hasActivePass: hasGoldPassCrest(progress.playPass),
         status: 'Home Hub',
@@ -192,7 +215,9 @@ export const LiveRanks: React.FC<{
     const list =
       gameFilter === 'global'
         ? normalized
-        : normalized.filter((p) => p.favoriteGame === gameFilter || p.isSelf);
+        : normalized.filter(
+            (p) => getWinsForFilter(p, gameFilter) > 0 || p.favoriteGame === gameFilter || p.isSelf
+          );
 
     return [...list].sort((a, b) => {
       if (gameFilter === 'stackstorm') {
@@ -201,7 +226,9 @@ export const LiveRanks: React.FC<{
         return (
           bw - aw ||
           (b.stackStormBestHeightM ?? 0) - (a.stackStormBestHeightM ?? 0) ||
-          b.gems - a.gems
+          b.gems - a.gems ||
+          (b.gamesPlayed ?? 0) - (a.gamesPlayed ?? 0) ||
+          (a.name || '').localeCompare(b.name || '')
         );
       }
       if (gameFilter === 'glowtrails') {
@@ -210,7 +237,9 @@ export const LiveRanks: React.FC<{
         return (
           bw - aw ||
           (b.glowTrailsBestPct ?? 0) - (a.glowTrailsBestPct ?? 0) ||
-          b.gems - a.gems
+          b.gems - a.gems ||
+          (b.gamesPlayed ?? 0) - (a.gamesPlayed ?? 0) ||
+          (a.name || '').localeCompare(b.name || '')
         );
       }
       if (gameFilter === 'monsoonlane') {
@@ -219,7 +248,9 @@ export const LiveRanks: React.FC<{
         return (
           bw - aw ||
           (b.monsoonLaneBestKites ?? 0) - (a.monsoonLaneBestKites ?? 0) ||
-          b.gems - a.gems
+          b.gems - a.gems ||
+          (b.gamesPlayed ?? 0) - (a.gamesPlayed ?? 0) ||
+          (a.name || '').localeCompare(b.name || '')
         );
       }
       if (gameFilter === 'marblerush') {
@@ -228,10 +259,17 @@ export const LiveRanks: React.FC<{
         return (
           bw - aw ||
           (a.marbleRushBestTimeSec ?? 999) - (b.marbleRushBestTimeSec ?? 999) ||
-          b.gems - a.gems
+          b.gems - a.gems ||
+          (b.gamesPlayed ?? 0) - (a.gamesPlayed ?? 0) ||
+          (a.name || '').localeCompare(b.name || '')
         );
       }
-      return b.wins - a.wins || b.gems - a.gems;
+      return (
+        b.wins - a.wins ||
+        b.gems - a.gems ||
+        (b.gamesPlayed ?? 0) - (a.gamesPlayed ?? 0) ||
+        (a.name || '').localeCompare(b.name || '')
+      );
     });
   }, [
     players,
@@ -364,17 +402,21 @@ export const LiveRanks: React.FC<{
           <GemsPill gems={trueGems} onAddClick={onOpenShop} />
         </div>
 
-        {/* Compact Dark Frosted Live Count Pill */}
-        <div className="flex justify-center -mt-0.5">
+        {/* Compact Dark Frosted Live Count Pills */}
+        <div className="flex justify-center items-center gap-2 -mt-0.5 flex-wrap">
           <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-0.5 bg-slate-950/88 backdrop-blur-md border border-amber-300/30 shadow-[0_4px_12px_rgba(0,0,0,0.5)]">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
-            </span>
-            <span className="text-[11px] font-extrabold text-amber-50 tracking-wide tabular-nums">
-              {liveOnlinePlayers.length} Online
+            <span className="inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+            <span className="text-[11px] font-extrabold text-amber-50 tracking-wide tabular-nums uppercase">
+              {liveOnlinePlayers.length} ONLINE NOW
             </span>
           </div>
+          {tab === 'leaderboard' && (
+            <div className="inline-flex items-center gap-1.5 rounded-full px-3 py-0.5 bg-slate-950/88 backdrop-blur-md border border-[#DAB36C]/35 shadow-[0_4px_12px_rgba(0,0,0,0.5)]">
+              <span className="text-[11px] font-extrabold text-[#FDE68A] tracking-wide tabular-nums uppercase">
+                {filteredLeaderboard.length} NINJAS RANKED
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Segmented Mode Switcher */}
@@ -446,7 +488,7 @@ export const LiveRanks: React.FC<{
                 <div className="flex items-center gap-1.5">
                   <span className="inline-block w-2 h-2 rounded-full bg-emerald-400" />
                   <span className="font-display font-black text-sm tracking-wide text-amber-100 uppercase truncate">
-                    {players.length} Players Active Now
+                    {liveOnlinePlayers.length} Players Active Now
                   </span>
                 </div>
                 {createdRoom ? (
@@ -506,11 +548,15 @@ export const LiveRanks: React.FC<{
                     </div>
 
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
                         <p className="font-sans font-extrabold text-sm text-white truncate">
                           {isSelf ? progress.playerName : p.name}
-                          {isSelf ? ' (You)' : ''}
                         </p>
+                        {isSelf && (
+                          <span className="shrink-0 px-1.5 py-0.5 rounded-md bg-[#2A2010] border border-[#DAB36C]/65 text-[9px] font-black tracking-wider text-[#FDE68A] uppercase">
+                            YOU &bull; ONLINE
+                          </span>
+                        )}
                         {(isSelf ? hasGoldPassCrest(progress.playPass) : p.hasActivePass) && (
                           <PlayPassCrestBadge compact />
                         )}
@@ -562,6 +608,23 @@ export const LiveRanks: React.FC<{
       ) : (
         /* 2 & 3. ROYAL PODIUM, SCROLLABLE RANKED ROWS & STICKY YOUR RANK BAR */
         <div className="relative z-10 flex-1 min-h-0 flex flex-col overflow-hidden">
+          {leaderboardError && (
+            <div className="shrink-0 mx-4 mb-2 rounded-2xl border border-rose-500/45 bg-slate-950/90 px-3.5 py-2.5 flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-rose-200 truncate">
+                Unable to load leaderboard
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  sfx.click();
+                  backend.retryLeaderboard();
+                }}
+                className="shrink-0 px-3 py-1 rounded-lg bg-[#2A2010] border border-[#DAB36C]/60 text-[11px] font-display font-black tracking-wider text-[#FDE68A] uppercase"
+              >
+                Retry
+              </button>
+            </div>
+          )}
           {/* Scrollable Podium + #4..N List */}
           <div className="flex-1 min-h-0 overflow-y-auto ninja-scroll px-4 pb-2">
             {/* Soft Warm Radial Sunbeam Behind #1 */}
@@ -630,6 +693,12 @@ export const LiveRanks: React.FC<{
                           <div className="w-full h-full rounded-full overflow-hidden bg-slate-900 border border-slate-950">
                             <AvatarSvg avatarId={entry.avatarId} />
                           </div>
+                          {entry.online && (
+                            <span
+                              title="Online now"
+                              className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-slate-950"
+                            />
+                          )}
                         </div>
                       </div>
 
@@ -642,6 +711,11 @@ export const LiveRanks: React.FC<{
                         >
                           {entry.name}
                         </span>
+                        {entry.isSelf && (
+                          <span className="shrink-0 px-1 py-[1px] rounded bg-[#2A2010] border border-[#DAB36C]/65 text-[8px] font-black tracking-wider text-[#FDE68A] uppercase">
+                            YOU
+                          </span>
+                        )}
                         {entry.hasActivePass && <PlayPassCrestBadge compact />}
                       </div>
 
@@ -682,21 +756,31 @@ export const LiveRanks: React.FC<{
                       <span className="w-5 text-center font-display font-black text-base text-amber-100/90 tabular-nums shrink-0">
                         {rank}
                       </span>
-                      <div className="w-9 h-9 rounded-full p-[1.5px] bg-gradient-to-b from-[#FDE68A] via-[#C6933E] to-[#78350F] shrink-0 shadow">
+                      <div className="relative w-9 h-9 rounded-full p-[1.5px] bg-gradient-to-b from-[#FDE68A] via-[#C6933E] to-[#78350F] shrink-0 shadow">
                         <div className="w-full h-full rounded-full overflow-hidden bg-slate-900">
                           <AvatarSvg avatarId={entry.avatarId} />
                         </div>
+                        {entry.online && (
+                          <span
+                            title="Online now"
+                            className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border-2 border-slate-950"
+                          />
+                        )}
                       </div>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
                             {entry.name}
-                            {entry.isSelf ? ' (You)' : ''}
                           </p>
+                          {entry.isSelf && (
+                            <span className="shrink-0 px-1.5 py-[1px] rounded bg-[#2A2010] border border-[#DAB36C]/65 text-[8.5px] font-black tracking-wider text-[#FDE68A] uppercase">
+                              YOU
+                            </span>
+                          )}
                           {entry.hasActivePass && <PlayPassCrestBadge compact />}
                         </div>
                         <p className="text-[11px] font-semibold text-slate-300/85 tabular-nums leading-tight mt-0.5">
-                          {metricWins} Wins
+                          {metricWins} Wins &bull; {entry.gamesPlayed ?? 0} Matches
                         </p>
                       </div>
                     </div>
@@ -738,14 +822,17 @@ export const LiveRanks: React.FC<{
                   </div>
                 </div>
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1 min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <p className="font-sans font-extrabold text-[13px] text-white truncate leading-tight">
-                      {progress.playerName} (You)
+                      {progress.playerName}
                     </p>
+                    <span className="shrink-0 px-1.5 py-[1px] rounded bg-[#2A2010] border border-[#DAB36C]/65 text-[8.5px] font-black tracking-wider text-[#FDE68A] uppercase">
+                      YOU
+                    </span>
                     {hasGoldPassCrest(progress.playPass) && <PlayPassCrestBadge compact />}
                   </div>
                   <p className="text-[11px] font-semibold text-emerald-200/85 tabular-nums leading-tight mt-0.5">
-                    {selfMetricWins} Wins
+                    {selfMetricWins} Wins &bull; {progress.totalMatches ?? 0} Matches
                   </p>
                 </div>
               </div>

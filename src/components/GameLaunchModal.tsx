@@ -216,7 +216,7 @@ export const GameLaunchModal: React.FC<GameLaunchModalProps> = ({
       const ok = await onJoinRoom(cleaned);
       if (!ok) {
         sfx.error();
-        setRoomError(`Room ${cleaned} was not found`);
+        setRoomError('Room not found or already ended.');
       } else {
         onClose();
       }

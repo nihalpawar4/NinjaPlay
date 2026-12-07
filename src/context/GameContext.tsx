@@ -2,6 +2,8 @@ import React, { createContext, useCallback, useContext, useEffect, useRef } from
 import { HeroId, PetId, PlayerProgress, ThemeId } from '../types/game';
 import { getHeroMeta, getPetMeta } from '../data/catalog';
 import { THEME_CATALOG } from '../theme/ThemeProvider';
+import { auth } from '../firebase/firebaseConfig';
+import { syncLeaderboardEntry } from '../services/rtdbService';
 import {
   isWelcomeTrialActive,
   normalizePermanentHeroes,
@@ -78,6 +80,32 @@ export const GameProvider: React.FC<{
     },
     [onUpdateProgress]
   );
+
+  useEffect(() => {
+    const user = auth.currentUser;
+    if (!user || user.isAnonymous || !progress?.playerId || progress.playerId !== user.uid) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void syncLeaderboardEntry(user.uid, progress);
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    progress,
+    progress?.playerId,
+    progress?.playerName,
+    progress?.wins,
+    progress?.totalMatches,
+    progress?.gems,
+    progress?.level,
+    progress?.equippedHero,
+    progress?.equippedPet,
+    progress?.avatarId,
+    progress?.playPass?.type,
+    progress?.playPass?.expiresAt,
+  ]);
 
   useEffect(() => {
     return subscribeGemLedger((balance) => {
